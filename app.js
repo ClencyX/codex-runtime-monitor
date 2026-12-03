@@ -129,7 +129,7 @@ function updateEventRow(li,row,now){
  li.className=[event.kind==='warning'?'warning':'',running?'running':'',node.groupRunning?'group-running':''].filter(Boolean).join(' ');
  li.dataset.eventKey=event.key;li.dataset.depth=String(row.depth);li.dataset.parentKey=node.parent?.event.key||'';
  const [time,elapsed,stateCell,modelCell,label]=li.children;
- modelCell.textContent=[node.model,node.effort].filter(Boolean).join(' · ')||'—';modelCell.title=modelCell.textContent;
+ modelCell.textContent=[node.model,node.effort].filter(Boolean).join(' · ')||(node.isWorkAgent?t('模型未知'):'—');modelCell.title=modelCell.textContent;
  const began=event.operation?event.startedAt:event.at;
  time.dateTime=Number.isFinite(began)?new Date(began).toISOString():'';time.textContent=t(Number.isFinite(began)?new Date(began).toLocaleTimeString(I18n.locale(),{hour12:false}):'时间未知');
  const live=running&&online&&Number.isFinite(event.startedAt);
@@ -295,7 +295,7 @@ function taskStatusText(status,reason){return status==='terminated'?'任务终�
 function duration(ms){if(ms===null||!Number.isFinite(ms))return '—';const s=Math.max(0,Math.floor(ms/1000));return s>=3600?`${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`:`${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;}
 function short(ms){return CodexMonitorActivity.formatDuration(ms);}
 function text(id,value){const node=$(id);node.dataset.i18nSource=String(value??'');node.textContent=t(value);}
-function safeOption(title,id,internal=false){const option=document.createElement('option');option.value=id;option.textContent=internal?`${t('内部审查')} · ${title} (${id.slice(0,8)})`:title;return option;}
+function safeOption(title,id,internal=false){const option=document.createElement('option');option.value=id;option.textContent=internal?`${t('内部审查')} · ${title} (${id.slice(0,8)})`:t(title);return option;}
 function stateUrl(id=selected){const params=new URLSearchParams();if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
 $('quota-refresh').addEventListener('click',async()=>{const button=$('quota-refresh');button.disabled=true;try{const response=await fetch('/api/quota/refresh',{method:'POST',headers:{'X-Monitor-Action':'refresh-quota'}});if(!response.ok&&response.status!==429)throw Error();await poll();}catch{text('quota-status','额度刷新失败，请稍后重试');}finally{button.disabled=false;}});
 try{$('show-internal').checked=localStorage.getItem('codex-monitor-show-internal')==='true';}catch{}
@@ -304,7 +304,25 @@ try{$('threshold').value=localStorage.getItem('codex-monitor-threshold')||'60';}
 $('threshold').addEventListener('change',()=>{try{localStorage.setItem('codex-monitor-threshold',$('threshold').value);}catch{}render();});
 $('sessions').addEventListener('change',()=>{selected=$('sessions').value;$('follow').checked=false;current=null;lastEvents='';generation++;stateController?.abort();poll();});
 $('follow').addEventListener('change',()=>{generation++;stateController?.abort();poll();});
-$('stop').addEventListener('click',async()=>{if(!confirm(t('退出监控服务？这不会停止 Codex。')))return;try{const r=await fetch('/api/shutdown',{method:'POST',headers:{'X-Monitor-Action':'shutdown'}});if(!r.ok)throw Error();stopped=true;online=false;showOffline('监控已退出。Codex 不受影响；双击“启动监控.cmd”可重新打开。');text('health','监控已停止');$('stop').disabled=true;}catch{showOffline('未能退出监控，请稍后重试。');}});
+async function stopMonitor(){
+ const button=$('stop');
+ if(button.disabled||!confirm(t('退出监控服务？这不会停止 Codex。')))return;
+ button.disabled=true;
+ try{
+  const response=await fetch('/api/shutdown',{method:'POST',headers:{'X-Monitor-Action':'shutdown'}});
+  if(!response.ok)throw Error();
+ }catch{
+  button.disabled=false;
+  showOffline('未能退出监控，请稍后重试。');
+  return;
+ }
+ stopped=true;online=false;
+ generation++;stateController?.abort();
+ showOffline('监控已退出。Codex 不受影响；双击“启动监控.cmd”可重新打开。');
+ text('health','监控已停止');
+ window.close();
+}
+$('stop').addEventListener('click',stopMonitor);
 function showOffline(message){$('offline').hidden=false;text('offline',message);$('health-dot').classList.add('bad');}
 function checkStateFreshness(){
  if(online&&lastStateReceivedAt!==null&&performance.now()-lastStateReceivedAt>stateStaleMs){online=false;showOffline('监控数据已超时，正在重新连接。下方是最后一次读取的记录。');text('health','监控数据已过期');}
@@ -330,9 +348,10 @@ function render(){
  const now=Date.now()+offset,active=s.status==='running',end=s.endedAt||now;
  text('status',online?taskStatusText(s.status,s.terminationReason):'监控离线');$('status').className=`badge ${online?s.status:'unknown'}`;
  text('elapsed-label',active?'本轮已用时':s.status==='terminated'?'本轮终止前用时':s.status==='unknown'?'本轮耗时未知':'本轮总用时');text('elapsed',s.status==='terminated'&&!s.endedAt?'—':s.startedAt?duration(end-s.startedAt):'--:--');
- text('model',[s.model,s.effort].filter(Boolean).join(' · '));text('session-id',s.id.slice(0,8));text('last-action',s.lastAction);
+ text('model',[s.model,s.effort].filter(Boolean).join(' · '));text('session-id',s.id.slice(0,8));text('last-action',active&&s.familyActivityName?s.familyActivityName+' · '+t('最近活动'):s.lastAction);
  text('hero-note',active?'计时持续更新；实际内部处理状态以可观察事件为限。':s.status==='terminated'?(s.endedAt?'已记录终止事件，计时已停止。':'已被新一轮替代；未取得确切结束时间，耗时未知。'):s.status==='unknown'?'尚无完整任务起止记录，不能判断任务是否运行。':'已记录结束事件，计时已停止。');
- const quiet=s.lastActivityAt?Math.max(0,now-s.lastActivityAt):null;text('quiet',duration(quiet));text('quiet-caption',active?'距离最近一次可识别活动':'距最后活动；本轮已结束或状态未知');
+ const recent=active?(s.familyActivityAt||s.lastActivityAt):s.lastActivityAt;
+ const quiet=recent?Math.max(0,now-recent):null;text('quiet',duration(quiet));text('quiet-caption',active&&s.familyActivityName?s.familyActivityName:active?'距离最近一次可识别活动':'距最后活动；本轮已结束或状态未知');
  text('first',s.firstReplyAt&&s.startedAt?duration(s.firstReplyAt-s.startedAt):active&&s.startedAt?duration(now-s.startedAt):'—');text('first-caption',s.firstReplyAt?'已记录首条回复':active?'仍在等待首条回复':'未记录首条回复');
  const pending=s.pending.at(-1);text('tool-label',pending?`${pending.label}（尚未记录返回）`:s.lastTool?s.lastTool.label+(s.lastTool.status==='unknown'?'（结束未确认）':'已结束'):'未记录工具调用');text('tool-duration',s.lastTool?short(s.lastTool.durationMs):'—');
  text('retries',s.retries);text('failures',s.failures);text('fallbacks',s.fallbacks);text('request-size',s.requestBytes!==null?`最近请求体 ${(s.requestBytes/1e6).toFixed(2)} MB`:'');

@@ -4,6 +4,7 @@
  const valid=value=>value==='en'||value==='zh-CN'?value:'zh-CN';
  try{language=valid(root.localStorage?.getItem(key));}catch{}
  const en=new Map([
+  ['模型未知','Unknown model'],
   ['进行中', 'In progress'],['当前版本', 'Current version'],['检查更新', 'Check for updates'],['正在检查更新…', 'Checking…'],
   ['仅在点击时访问 GitHub，不上传监控数据。', 'Contacts GitHub only when clicked. No monitoring data is uploaded.'],
   ['正在向 GitHub 查询公开版本信息…', 'Reading public release information from GitHub…'],
@@ -118,6 +119,9 @@
   const source=String(value??'');if(language!=='en'||!/[\u3400-\u9fff]/.test(source))return source;
   if(en.has(source))return en.get(source);
   // A task title includes user content. Translate its prefix and preserve the prompt.
+  const receipt=/^收到子智能体 (.+) 的(最终回复|消息)$/.exec(source);
+  if(receipt)return 'Received '+(receipt[2]==='最终回复'?'final reply':'message')+' from subagent '+receipt[1];
+  if(source.startsWith('子任务 '))return 'Subtask '+source.slice(4).replace('父会话','Parent session');
   if(source.startsWith('任务：'))return 'Task: '+source.slice(3);
   if(source.includes('\n'))return source.split('\n').map(translate).join('\n');
   if(source.includes('；'))return source.split('；').map(translate).join('; ');

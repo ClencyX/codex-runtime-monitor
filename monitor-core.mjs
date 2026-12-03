@@ -4,7 +4,7 @@ import {StringDecoder} from 'node:string_decoder';
 
 const timestamp=value=>{if(typeof value==='number')return value<1e12?value*1000:value;const n=Date.parse(value);return Number.isFinite(n)?n:null;};
 export function blankState(id=''){
- return {id,title:'Codex 会话',cwd:'',model:'',effort:'',turnId:null,taskTitle:null,status:'unknown',terminationCode:null,terminationReason:null,terminationAt:null,startedAt:null,endedAt:null,firstReplyAt:null,lastActivityAt:null,lastAction:'尚未读取到活动',pending:[],lastTool:null,plan:[],retries:0,failures:0,fallbacks:0,requestBytes:null,events:[],readError:null,dbError:null};
+ return {id,title:'Codex 会话',cwd:'',model:'',effort:'',turnId:null,recordedModel:null,childStarts:[],taskTitle:null,status:'unknown',terminationCode:null,terminationReason:null,terminationAt:null,startedAt:null,endedAt:null,firstReplyAt:null,lastActivityAt:null,lastAction:'尚未读取到活动',pending:[],lastTool:null,plan:[],retries:0,failures:0,fallbacks:0,requestBytes:null,events:[],readError:null,dbError:null};
 }
 function activity(s,at,label){
  if(at>=(s.lastActivityAt||0))s.lastAction=label;
@@ -71,6 +71,7 @@ function beginCall(s,p,at,metadata){
  const callId=String(id),key='call:'+callId;
  const existing=s.events.find(e=>e.key===key);if(existing){Object.assign(existing,references(p,{},metadata));return;}
  const event={key,callId,at,startedAt:at,endedAt:null,toolLabel:label,label:label+'（运行中）',kind:'tool',operation:true,status:'running',durationMs:null,...references(p,{},metadata)};
+ if(/(?:^|\.)spawn_agent$/.test(p.name||''))event.spawnsAgent=true;
  if(p.name==='exec')event.codeMode=true;
  s.events.push(event);s.events.sort((a,b)=>a.at-b.at);s.pending.push({id:callId,label,startedAt:at,eventKey:key});activity(s,at,event.label);
 }
@@ -139,10 +140,25 @@ function start(s,p,at){
  addEvent(s,at,'任务已记录','start');
 }
 function plan(s,list){if(Array.isArray(list))s.plan=list.slice(0,30).map(x=>({step:String(x.step||x.content||'任务步骤').slice(0,180),status:/completed/.test(x.status)?'completed':/in.?progress/i.test(x.status)?'inProgress':'pending'}));}
+function receivedAgentMessage(s,p,at,ordinal){
+ if(!Number.isFinite(at)||typeof p.author!=='string'||p.recipient!=='/root')return;
+ const sender=/^\/root\/([^/\s\x00-\x1f]{1,100})$/u.exec(p.author)?.[1];
+ if(!sender)return;
+ const final=Array.isArray(p.content)&&p.content.some(block=>/^Message Type: FINAL_ANSWER\r?\n/.test(block?.text||''));
+ const label='收到子智能体 '+sender+(final?' 的最终回复':' 的消息');
+ const key='agent-receipt:'+(identifier(p.id)??ordinal??(at+':'+label));
+ if(s.events.some(event=>event.key===key))return;
+ s.events.push({key,at,label,kind:'activity',durationMs:null});
+ s.events.sort((a,b)=>a.at-b.at);activity(s,at,label);
+}
 export function reduceRecord(s,r){
  const p=r.payload||{},recordAt=timestamp(r.timestamp),at=Number.isFinite(recordAt)?recordAt:Date.now();
  if(r.type==='session_meta'){s.id=p.id||p.session_id||s.id;s.cwd=p.cwd||'';return;}
- if(r.type==='turn_context'){s.model=p.model||s.model;s.effort=p.effort||p.collaboration_mode?.settings?.reasoning_effort||s.effort;return;}
+ if(r.type==='turn_context'){
+  const effort=p.effort||p.collaboration_mode?.settings?.reasoning_effort;
+  if(p.model&&(!p.turn_id||p.turn_id===s.turnId))s.recordedModel={name:p.model,effort:effort||''};
+  s.model=p.model||s.model;s.effort=effort||s.effort;return;
+ }
  if(r.type==='event_msg'){
   // Prefer event timestamps: payload task boundaries may be rounded to seconds.
   if(p.type==='task_started'){if(p.turn_id&&p.turn_id===s.turnId)return;start(s,p,Number.isFinite(recordAt)?recordAt:timestamp(p.started_at)||at);return;}
@@ -157,6 +173,15 @@ export function reduceRecord(s,r){
    const item=p.item||{},type=String(item.type||'').toLowerCase();
    const startedAt=timestamp(p.started_at_ms??item.started_at_ms),endedAt=timestamp(p.completed_at_ms??item.completed_at_ms);
    const duration=Number.isFinite(startedAt)&&startedAt>0&&Number.isFinite(endedAt)&&endedAt>0&&endedAt>=startedAt?endedAt-startedAt:null;
+   if(type==='subagentactivity'&&item.kind==='started'&&p.turn_id&&p.turn_id===s.turnId){
+    const childId=identifier(item.agent_thread_id);
+    if(childId){
+     const callId=identifier(item.id)||identifier(p.call_id);
+     const known=s.childStarts.find(child=>child.id===childId);
+     if(!known)s.childStarts.push({id:childId,at,callId});
+     else if(!known.callId)known.callId=callId;
+    }
+   }
    if(type==='usermessage')userTitle(s,item.content);
    else if(type==='reasoning')modelEvent(s,item.id,at,'item');
    else if(type==='commandexecution'||type==='mcptoolcall'||type==='filechange'){
@@ -170,6 +195,11 @@ export function reduceRecord(s,r){
  }
  if(r.type!=='response_item')return;
  if(s.startedAt&&at<s.startedAt)return;
+ if(p.type==='agent_message'){
+  const turn=p.internal_chat_message_metadata_passthrough?.turn_id;
+  if(!turn||turn===s.turnId)receivedAgentMessage(s,p,recordAt,r.ordinal);
+  return;
+ }
  if(p.type==='message'&&p.role==='user'){userTitle(s,p.content);return;}
  if(p.type==='message'&&p.role==='assistant'){
   if(!s.firstReplyAt)s.firstReplyAt=at;
@@ -258,7 +288,7 @@ export function reduceLog(s,row){
 }
 
 export class SessionTail{
- constructor(file,state){this.file=file;this.state=state;this.turns=new Map();this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.dropping=false;this.logRevision=0;this.pendingLogs=new Map();this.logRoutes=null;}
+ constructor(file,state,fromStart=false){this.fromStart=fromStart;this.file=file;this.state=state;this.turns=new Map();this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.dropping=false;this.logRevision=0;this.pendingLogs=new Map();this.logRoutes=null;}
  logStates(){if(!this.logRoutes)this.logRoutes=[...this.turns.values(),this.state].sort((a,b)=>(a.startedAt||0)-(b.startedAt||0));return this.logRoutes;}
  acceptLog(row,queue=true){
   const at=logTimestamp(row),turn=logTurn(row),states=this.logStates();
@@ -286,8 +316,10 @@ export class SessionTail{
  accept(record){
   this.logRoutes=null;
   const p=record.payload||{};
-  if(record.type==='event_msg'&&p.turn_id&&p.turn_id!==this.state.turnId&&p.type!=='task_started'&&this.turns.has(p.turn_id)){
-   reduceRecord(this.turns.get(p.turn_id),record);return;
+  const sourceTurn=record.type==='response_item'&&p.type==='agent_message'
+   ?p.internal_chat_message_metadata_passthrough?.turn_id:record.type==='event_msg'?p.turn_id:null;
+  if(sourceTurn&&sourceTurn!==this.state.turnId&&p.type!=='task_started'&&this.turns.has(sourceTurn)){
+   reduceRecord(this.turns.get(sourceTurn),record);return;
   }
   if(record.type==='event_msg'&&p.type==='task_started'&&this.state.turnId&&p.turn_id!==this.state.turnId){
    const previous=structuredClone(this.state);
@@ -305,7 +337,7 @@ export class SessionTail{
   try{
    const size=fs.statSync(this.file).size;
     if(size<this.offset){const keep={id:this.state.id,title:this.state.title};Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
-   if(!this.initialized){this.offset=Math.max(0,size-8*1024*1024);this.dropping=this.offset>0;this.initialized=true;}
+   if(!this.initialized){this.offset=this.fromStart?0:Math.max(0,size-8*1024*1024);this.dropping=this.offset>0;this.initialized=true;}
    if(size>this.offset){const fd=fs.openSync(this.file,'r');try{let budget=12*1024*1024;while(this.offset<size&&budget>0){const b=Buffer.alloc(Math.min(1024*1024,size-this.offset,budget));const n=fs.readSync(fd,b,0,b.length,this.offset);if(!n)break;this.offset+=n;budget-=n;this.consume(this.decoder.write(b.subarray(0,n)));}}finally{fs.closeSync(fd);}}
    this.state.readError=null;
   }catch(e){this.state.readError=e.code==='EACCES'?'会话日志读取权限不足':'暂时无法读取会话日志';}
@@ -314,7 +346,7 @@ export class SessionTail{
 
 
 const classificationCache=new Map();
-function guardianSession(file){
+function sessionIdentity(file){
  if(classificationCache.has(file))return classificationCache.get(file);
  let fd;
  try{
@@ -323,25 +355,34 @@ function guardianSession(file){
   const record=JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/,''));
   if(record.type!=='session_meta')return false;
   const source=record.payload?.source;
-  const internal=String(source?.subagent?.other||'').toLowerCase()==='guardian';
-  classificationCache.set(file,internal);return internal;
+  const agent=source?.subagent,spawn=agent?.thread_spawn;
+  const spawnParent=identifier(spawn?.parent_thread_id),headerParent=identifier(record.payload.parent_thread_id);
+  const parentId=spawnParent&&headerParent&&spawnParent!==headerParent?null:spawnParent||headerParent;
+  const pathName=spawn?.agent_path||record.payload.agent_path;
+  const identity={isGuardianReview:String(agent?.other||'').toLowerCase()==='guardian',
+   createdAt:timestamp(record.payload.timestamp??record.timestamp),isWorkAgent:Boolean(spawn||record.payload.thread_source==='subagent'),parentId,
+   agentName:typeof pathName==='string'?pathName.split('/').filter(Boolean).pop()?.slice(0,100):null};
+  classificationCache.set(file,identity);return identity;
  }catch{return false;}finally{if(fd!==undefined)fs.closeSync(fd);}
 }
 // Only recorded task starts determine automatic following; log writes are not task starts.
 export function latestStartedSession(sessions,starts){
  let latest=null,latestAt=-Infinity;
  for(const session of sessions){
-  const at=starts.get(session.id);if(session.isGuardianReview||!Number.isFinite(at))continue;
+  const at=starts.get(session.id);if(session.isGuardianReview||session.isWorkAgent||!Number.isFinite(at))continue;
   if(at>latestAt||latest&&at===latestAt&&session.id<latest.id){latest=session;latestAt=at;}
  }return latest;
 }
-export function visibleSessions(sessions,includeInternal=false,pinnedId=null){
- const normal=sessions.filter(s=>!s.isGuardianReview).slice(0,50);
+export function visibleSessions(sessions,includeInternal=false,pinnedId=null,requestedId=null){
+ const normal=sessions.filter(s=>!s.isGuardianReview&&!s.isWorkAgent).slice(0,50);
  const pinned=sessions.find(s=>s.id===pinnedId&&!s.isGuardianReview);
  if(pinned&&!normal.some(s=>s.id===pinnedId)){normal.pop();normal.unshift(pinned);}
- if(!includeInternal)return normal;
- // Internal entries cannot crowd normal chats out of the selector.
- return [...normal,...sessions.filter(s=>s.isGuardianReview).slice(0,50)].sort((a,b)=>b.mtime-a.mtime);
+ const agents=sessions.filter(s=>s.isWorkAgent&&!s.isGuardianReview).slice(0,50);
+ normal.push(...agents.filter(agent=>!normal.some(entry=>entry.id===agent.id)));
+ if(includeInternal)normal.push(...sessions.filter(s=>s.isGuardianReview).slice(0,50));
+ const requested=sessions.find(s=>s.id===requestedId&&(includeInternal||!s.isGuardianReview));
+ if(requested&&!normal.some(s=>s.id===requestedId))normal.push(requested);
+ return normal.sort((a,b)=>b.mtime-a.mtime);
 }
 
 export function discoverSessions(home){
@@ -349,14 +390,14 @@ export function discoverSessions(home){
  try{files=fs.readdirSync(root,{recursive:true}).filter(x=>/(?:^|[\\/])rollout-[^\\/]+\.jsonl$/.test(x));}catch{return [];}
  const names=new Map();try{for(const line of fs.readFileSync(path.join(home,'session_index.jsonl'),'utf8').split('\n')){try{const v=JSON.parse(line);if(v.id&&v.thread_name)names.set(v.id,String(v.thread_name).slice(0,100));}catch{}}}catch{}
  const recent=files.flatMap(f=>{const id=path.basename(f).match(/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\.jsonl$/i)?.[1];if(!id)return [];try{const file=path.join(root,f),stat=fs.statSync(file);return [{id,file,mtime:stat.mtimeMs,title:names.get(id)||`会话 ${id.slice(0,8)}`}];}catch{return [];}}).sort((a,b)=>b.mtime-a.mtime);
- const selected=[];let normal=0,internal=0;
+ const selected=[];let normal=0,internal=0,agents=0;
  // Creation dates and internal traffic cannot displace recently active chats.
  for(const entry of recent){
-  const isGuardianReview=guardianSession(entry.file);
-  if(isGuardianReview?internal>=500:normal>=500)continue;
-  selected.push({...entry,isGuardianReview});
-  if(isGuardianReview)internal++;else normal++;
-  if(normal>=500&&internal>=500)break;
+  const identity=sessionIdentity(entry.file)||{},isGuardianReview=Boolean(identity.isGuardianReview);
+  if(isGuardianReview?internal>=500:identity.isWorkAgent?agents>=500:normal>=500)continue;
+  selected.push({...entry,...identity,isGuardianReview});
+  if(isGuardianReview)internal++;else if(identity.isWorkAgent)agents++;else normal++;
+  if(normal>=500&&internal>=500&&agents>=500)break;
  }
  return selected;
 }

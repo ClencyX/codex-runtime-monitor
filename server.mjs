@@ -20,6 +20,36 @@ const port=pi>=0?Number(args[pi+1]):47831;
 if(!Number.isInteger(port)||port<0||port>65535)throw new Error('Invalid port');
 let sessions=[],selectedId=null,tail=null,state=null,db=null,hasLogNanos=false,lastDbId=0,dbRevision=null,lastDiscovery=0,lastCheckedAt=null,pollMs=0,discoveryError=null;
 const clients=new Set();
+const agentTails=new Map();
+
+function withAgents(turn,entries,seen,used){
+ const entry=entries.get(turn.id);
+ const result={...turn,children:[],familyActivityAt:turn.lastActivityAt};
+ if(entry?.isWorkAgent){
+  result.taskTitle='子任务 '+(entry.agentName||entry.id.slice(0,8));
+  result.model=turn.recordedModel?.name||'';
+  result.effort=turn.recordedModel?.effort||'';
+  result.isWorkAgent=true;
+ }
+ for(const start of turn.childStarts||[]){
+  const child=entries.get(start.id);
+  if(!child?.isWorkAgent||child.isGuardianReview||child.parentId!==turn.id||seen.has(child.id))continue;
+  let reader=agentTails.get(child.id);
+  if(!reader){reader=new SessionTail(child.file,blankState(child.id),true);agentTails.set(child.id,reader);}
+  if(!used.has(child.id))reader.poll();
+  used.add(child.id);
+  const childTurn=reader.getTurns(0).find(candidate=>candidate.turnId&&Number.isFinite(candidate.startedAt)&&candidate.startedAt>=child.createdAt);
+  if(!childTurn)continue;
+  const nested=withAgents(childTurn,entries,new Set([...seen,child.id]),used);
+  nested.spawnCallId=start.callId||null;
+  result.children.push(nested);
+  if(nested.familyActivityAt>result.familyActivityAt){
+   result.familyActivityAt=nested.familyActivityAt;
+   result.familyActivityName=nested.familyActivityName||nested.taskTitle;
+  }
+ }
+ return result;
+}
 const sessionContexts=new Map();
 const network=new NetworkMonitor();
 const networkHistory=new NetworkHistory();
@@ -92,16 +122,22 @@ const server=http.createServer((req,res)=>{
  }
  if(req.method==='GET'&&url.pathname==='/api/state'){
   const includeInternal=url.searchParams.get('includeInternal')==='1';
-  const latestNormal=latestNormalSession(),choices=visibleSessions(sessions,includeInternal,latestNormal?.id);
   const requested=url.searchParams.get('session');
   if(requested&&!sessions.some(s=>s.id===requested)){json(res,404,{error:'会话不存在'});return;}
+  const latestNormal=latestNormalSession(),choices=visibleSessions(sessions,includeInternal,latestNormal?.id,requested);
   const desired=choices.find(s=>s.id===(requested||selectedId))||latestNormal||(includeInternal?choices[0]:null);
   if(desired){if(desired.id!==selectedId)select(desired.id);poll();}else{state=null;tail=null;selectedId=null;}
   const since=Number(url.searchParams.get('historySince'));
   const turns=tail?tail.getTurns(Number.isFinite(since)&&since>0?since:Date.now(),url.searchParams.get('initialTurn')):[];
-  json(res,200,{turns,network:network.snapshot(),quota:quota.snapshot(selectedId),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
+  const entries=new Map(sessions.map(entry=>[entry.id,entry])),used=new Set();
+  const familyTurns=turns.map(turn=>withAgents(turn,entries,new Set([turn.id]),used));
+  for(const id of agentTails.keys())if(!used.has(id))agentTails.delete(id);
+  const currentTurn=familyTurns.at(-1)||state;
+  json(res,200,{turns:familyTurns,network:network.snapshot(),quota:quota.snapshot(selectedId),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
    latestSessionId:latestNormal?.id||null,internalSessionCount:sessions.filter(s=>s.isGuardianReview).length,
-   sessions:choices.map(({id,title,mtime,isGuardianReview})=>({id,title,mtime,isGuardianReview})),state});return;
+   sessions:choices.map(({id,title,mtime,isGuardianReview,isWorkAgent,parentId,agentName})=>({
+    id,title:isWorkAgent&&!isGuardianReview?'子任务 '+(agentName||id.slice(0,8))+' · '+(entries.get(parentId)?.title||'父会话')+' ('+(parentId||'?')+')':title,
+    mtime,isGuardianReview,isWorkAgent,parentId})),state:currentTurn});return;
  }
  if(req.method==='POST'&&url.pathname==='/api/quota/refresh'){
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='refresh-quota'){json(res,403,{error:'请求来源不允许'});return;}

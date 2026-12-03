@@ -18,8 +18,15 @@ test('latest means latest recorded task start, not file touch or background acti
 });
 test('latest real session remains selectable beyond fifty more recently touched chats',()=>{
  const sessions=Array.from({length:70},(_,i)=>({id:'prepared-'+i,mtime:100-i}));sessions.push({id:'running',mtime:1});
- const choices=visibleSessions(sessions,false,'running');assert.equal(choices.length,50);assert.equal(choices[0].id,'running');
+ const choices=visibleSessions(sessions,false,'running');assert.equal(choices.length,50);assert.equal(choices.at(-1).id,'running');
  sessions.push({id:'guardian',isGuardianReview:true,mtime:200});assert.ok(!visibleSessions(sessions,false,'guardian').some(s=>s.id==='guardian'));
+});
+test('visible sessions interleave working agents and roots by log update time',()=>{
+ const root={id:'parent',mtime:30},old={id:'old',mtime:10};
+ const agent={id:'timestamp',mtime:20,isWorkAgent:true},review={id:'review',mtime:25,isGuardianReview:true};
+ const sessions=[root,review,agent,old];
+ assert.deepEqual(visibleSessions(sessions).map(s=>s.id),['parent','timestamp','old']);
+ assert.deepEqual(visibleSessions(sessions,true).map(s=>s.id),['parent','review','timestamp','old']);
 });
 test('following reuses local starts with official quota disabled and ignores non-start events',async()=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'monitor-session-starts-'));const file=path.join(dir,'a.jsonl'),monitor=new QuotaMonitor(dir,{reader:{enabled:false,read:async()=>{throw Error('disabled');},stop(){}}});

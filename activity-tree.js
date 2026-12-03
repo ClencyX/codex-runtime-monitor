@@ -13,7 +13,7 @@
     const title=state.taskTitle||'任务：提问内容未获取...';
      event={...original,groupRoot:true,operation:true,toolLabel:title,label:title,taskStatus:state.unconfirmed?'unconfirmed':state.status,terminationReason:state.terminationReason,status:running?'running':state.status==='terminated'?'terminated':state.status==='failed'?'failed':ended?'returned':'unknown',startedAt:began?state.startedAt:null,endedAt:ended?state.endedAt:null,durationMs:!running&&ended&&began&&state.endedAt>=state.startedAt?state.endedAt-state.startedAt:null};
    }
-   nodes.set(event.key,{event,index,model:state.model||'',effort:state.effort||'',parent:null,children:[],childCount:0,descendantRecords:0,runningChildren:0,runningCount:0,operationCount:0,groupRunning:false});
+   nodes.set(event.key,{event,index,model:state.model||'',isWorkAgent:Boolean(state.isWorkAgent),effort:state.effort||'',parent:null,children:[],childCount:0,descendantRecords:0,runningChildren:0,runningCount:0,operationCount:0,groupRunning:false});
   }
   const calls=new Map(),items=new Map();
   function unique(map,id,node){if(!id)return;if(map.has(id))map.set(id,null);else map.set(id,node);}
@@ -40,6 +40,16 @@
    const parent=explicit||(!node.event.groupRoot?taskRoot:null);
    if(parent&&parent!==node){node.parent=parent;parent.children.push(node);}else roots.push(node);
   }
+  for(const child of state.children||[]){
+   const prefix=child.id+':'+child.turnId+':';
+   const tree=buildTree({...child,events:child.events.map(event=>({...event,key:prefix+event.key}))},order);
+   for(const [key,node] of tree.nodes)nodes.set(key,node);
+   const dispatch=calls.get(child.spawnCallId);
+   const parent=dispatch?.event.spawnsAgent?dispatch:taskRoot;
+   for(const node of tree.roots){
+    if(parent){node.parent=parent;parent.children.push(node);}else roots.push(node);
+   }
+  }
   const stack=roots.map(node=>[node,false]);
   while(stack.length){
    const [node,visited]=stack.pop();
@@ -58,7 +68,7 @@
    return delta||a.index-b.index;
   }
   roots.sort(compare);for(const node of nodes.values())node.children.sort(compare);
-  return {nodes,roots,eventCount:events.length,operationCount:roots.reduce((sum,node)=>sum+node.operationCount,0),runningCount:roots.reduce((sum,node)=>sum+node.runningCount,0)};
+  return {nodes,roots,eventCount:nodes.size,operationCount:roots.reduce((sum,node)=>sum+node.operationCount,0),runningCount:roots.reduce((sum,node)=>sum+node.runningCount,0)};
  }
  function visibleRows(tree,expanded=new Map()){
   const rows=[],stack=[];
