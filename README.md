@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**v0.1.7** · Windows · No npm dependencies · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
+**v0.1.8** · Windows · No npm dependencies · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
 **When Codex keeps showing “Thinking,” see what was actually recorded while you waited.**
 
@@ -68,6 +68,7 @@ Use **Exit monitor** or `停止监控.cmd` to stop the service. Closing only the
 [![Activity table with time, duration, status, model and operation columns, task groups and explicit child calls](docs/images/activity-en.png)](docs/images/activity-en.png)
 
 - **Current task:** elapsed time, time since last activity, first reply wait, and recorded model and reasoning-effort labels.
+- **Session relationships:** See which parent session a subagent belongs to and optionally show internal review sessions.
 - **Five-column activity table:** start time, duration, status, model and operation. Text is truncated to the actual column width; hover to read it in full.
 - **One row per call:** a live timer updates until the return is recorded, then the same row shows the final state and duration. Running groups stay on top in start order; other rows support either time order.
 - **Retained turns:** rounds observed by the window remain across later questions, refreshes and session switches. Branches use explicit parent identifiers, never guessed timing relationships.

@@ -10,7 +10,7 @@ const edge=[process.env['PROGRAMFILES(X86)'],process.env.PROGRAMFILES].filter(Bo
 if(!edge)throw Error('Microsoft Edge is required to render documentation screenshots.');
 const out=path.join(import.meta.dirname,'images');fs.mkdirSync(out,{recursive:true});
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'codex-monitor-docs-')),demo=await startDemo();
-const child=spawn(edge,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--remote-debugging-port=0','--remote-allow-origins=http://localhost',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
+const child=spawn(edge,['--headless=new','--hide-scrollbars','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--remote-debugging-port=0','--remote-allow-origins=http://localhost',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));let ws,seq=0;const pending=new Map(),errors=[],remote=[];
 try{
  let port;for(let i=0;i<100;i++){try{port=fs.readFileSync(path.join(profile,'DevToolsActivePort'),'utf8').split('\n')[0];break;}catch{await sleep(100);}}if(!port)throw Error('Edge debugging startup timeout');
@@ -29,8 +29,13 @@ try{
   await run(`document.querySelector('#retries-toggle').click();for(const b of document.querySelectorAll('#events .event-toggle'))if(b.getAttribute('aria-expanded')==='false')b.click();`);await sleep(150);
   assert.equal(demo.checks,language==='en'?2:0,'page load must not check updates');
   const overflow=await run('({page:document.documentElement.scrollWidth>innerWidth,panels:[...document.querySelectorAll(".panel")].filter(n=>!n.hidden).length})');assert.equal(overflow.page,false);assert.equal(overflow.panels,7);
-  await shot('overview-'+suffix+'.png');await shot('activity-'+suffix+'.png','#activity-panel');await shot('connections-'+suffix+'.png','#tools-panel');await shot('traffic-'+suffix+'.png','#network-panel');await shot('quota-expanded-'+suffix+'.png','#quota-panel');
-  await run(`document.querySelector('#quota-panel .panel-toggle').click()`);await shot('quota-collapsed-'+suffix+'.png','#quota-panel');await run(`document.querySelector('#quota-panel .panel-toggle').click();document.querySelector('#panel-order-toggle').click()`);await shot('arrange-'+suffix+'.png','#panel-order-settings');await run(`document.querySelector('#panel-order-toggle').click();document.querySelector('#update-check').click()`);await waitFor('!document.querySelector("#update-details").hidden');await shot('updates-'+suffix+'.png','.update-section');
+  await shot('overview-'+suffix+'.png');await shot('connections-'+suffix+'.png','#tools-panel');await shot('traffic-'+suffix+'.png','#network-panel');await shot('quota-expanded-'+suffix+'.png','#quota-panel');
+  await run(`document.querySelector('#quota-panel .panel-toggle').click()`);await shot('quota-collapsed-'+suffix+'.png','#quota-panel');await run(`document.querySelector('#quota-panel .panel-toggle').click();document.querySelector('#panel-order-toggle').click()`);await shot('arrange-'+suffix+'.png','#panel-order-settings');await run(`document.querySelector('#panel-order-toggle').click();document.querySelector('#update-check').click()`);await waitFor('!document.querySelector("#update-details").hidden');const sample=await run("document.querySelector('#update-status').textContent");
+  assert.ok(sample.includes('v0.1.8'));
+  if(await run("document.querySelector('#app-version').textContent.endsWith('v0.1.8')")){
+   assert.equal(await run("document.querySelector('#update-status').dataset.state"),'current');
+  }
+  await shot('updates-'+suffix+'.png','.update-section');
   // Browser UI checks: narrow viewport and a failed update request, then language switching.
   await send('Emulation.setDeviceMetricsOverride',{width:390,height:1000,deviceScaleFactor:1,mobile:false});assert.equal(await run('document.documentElement.scrollWidth>innerWidth'),false);
   await send('Emulation.setDeviceMetricsOverride',{width:820,height:1100,deviceScaleFactor:1,mobile:false});
@@ -43,6 +48,16 @@ try{
   }
   writeGif(path.join(out,'activity-'+suffix+'.gif'),frames);
   await fetch(demo.url+'/demo/config?lang='+language+'&updateError=1');await run(`document.querySelector('#update-check').click()`);await waitFor(`document.querySelector('#update-status').dataset.state==='error'`);assert.equal(await run(`document.querySelector('#update-details').hidden`),true);
+  // Expand both levels of the subagent example before capturing Recent Activity.
+  await fetch(demo.url+'/demo/config?lang='+language+'&subagents=1');
+  const receipt=language==='en'?'Received final reply from subagent qa':'收到子智能体 qa 的最终回复';
+  await waitFor(`document.querySelector('#events').innerText.includes(${JSON.stringify(receipt)})`);
+  const expand=label=>run(`[...document.querySelectorAll('#events li')].find(row=>row.querySelector('.event-text').innerText.trim()===${JSON.stringify(label)}).querySelector('.event-toggle').click()`);
+  await expand('spawn_agent');
+  await expand(language==='en'?'Subtask qa':'子任务 qa');
+  assert.ok(await run(`document.querySelector('#events li[data-depth="3"]')?.innerText.includes('gpt-6.2-sol')`));
+  await run("document.querySelector('#events').scrollTop=0");
+  await shot('activity-'+suffix+'.png','#activity-panel');
   // English fixtures must not retain Chinese prose in visible text.
   if(language==='en'){
    const chinese=await run(`document.body.innerText.split('\\n').filter(t=>/[\u3400-\u9fff]/.test(t)&&t.trim()!=='中文')`);assert.deepEqual(chinese,[],'English screenshots contain Chinese prose');

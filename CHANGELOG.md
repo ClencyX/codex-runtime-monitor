@@ -2,21 +2,23 @@
 
 ## v0.1.8 — 2026-12-03
 
-### 中文
-
-1. 新增对子智能体任务的监控支持。
-   - 在会话下拉列表中，可以单独查看子智能体会话及其所属主会话。
-   - 在主任务的「最近活动」中，展开 `spawn_agent` 调用，可以查看对应子任务的状态、耗时、实际使用的模型和活动记录。
-   - 在主任务的「最近活动」时间线上，可以看到主会话何时收到子智能体的消息和最终回复。
-2. 修复点击「退出监控」并确认后，监控窗口未自动关闭的问题。
-
-### English
+### What's new
 
 1. Added monitoring support for tasks that use subagents.
    - The session dropdown lets you open a subagent session directly and see which parent session it belongs to.
    - In the parent task’s **Recent Activity** panel, expand a `spawn_agent` call to see the subagent’s status, elapsed time, model, and activity.
    - The parent task’s **Recent Activity** timeline shows when the parent session received messages and final replies from subagents.
 2. Fixed an issue where the monitor window stayed open after you confirmed **Exit Monitor**.
+
+---
+
+### 更新内容
+
+1. 新增对子智能体任务的监控支持。
+   - 在会话下拉列表中，可以单独查看子智能体会话及其所属主会话。
+   - 在主任务的「最近活动」中，展开 `spawn_agent` 调用，可以查看对应子任务的状态、耗时、实际使用的模型和活动记录。
+   - 在主任务的「最近活动」时间线上，可以看到主会话何时收到子智能体的消息和最终回复。
+2. 修复点击「退出监控」并确认后，监控窗口未自动关闭的问题。
 
 ## v0.1.7 — 2026-11-19
 

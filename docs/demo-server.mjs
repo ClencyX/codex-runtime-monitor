@@ -2,10 +2,12 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import {compareVersions} from '../update.mjs';
 import {blankState} from '../monitor-core.mjs';
 const root=path.resolve(import.meta.dirname,'..');
 export async function startDemo(){
- const started=Date.now()-195000;let returned=false,returnedAt=null,checks=0,language='zh-CN',updateError=false;
+ const version=fs.readFileSync(path.join(root,'VERSION'),'utf8').trim(),latest='v0.1.8';
+ const started=Date.now()-195000;let returned=false,returnedAt=null,checks=0,language='zh-CN',updateError=false,subagents=false;
  const words=(zh,en)=>language==='en'?en:zh;
  function snapshot(){
   const now=Date.now(),s={...blankState('demo-session'),title:words('演示：排查连接并验证修改','Demo: investigate a connection and verify changes'),model:'gpt-6.1-sol',effort:'high',turnId:'demo-turn',taskTitle:'任务：'+words('检查连接记录，修复问题并运行验证','Inspect connection records, fix the issue and run verification'),status:'running',startedAt:started,firstReplyAt:started+4000,lastActivityAt:now-2000,lastAction:words('正在运行验证','Running verification'),retries:2,failures:1,fallbacks:1,requestBytes:124000,pending:returned?[]:[{id:'verify',label:words('本地命令','Local command'),startedAt:started+160000}],plan:[{step:words('检查连接记录','Inspect connection records'),status:'completed'},{step:words('修复并验证','Apply and verify the fix'),status:'inProgress'},{step:words('整理检查结果','Summarize findings'),status:'pending'}]};
@@ -20,6 +22,20 @@ export async function startDemo(){
    op('verify',words('本地命令','Local command'),160000,returned?returnedAt-started-160000:null,returned?'returned':'running','batch'),
    op('read2',words('检索或读取文件','Search or read files'),157000,760,'returned','batch')];
   s.lastTool={label:words('修改文件','File change'),durationMs:1400,status:'completed'};
+  if(subagents){
+   const childStart=started+15000,childEnd=childStart+77000;
+   const child={...blankState('demo-qa'),turnId:'qa-turn',isWorkAgent:true,spawnCallId:'dispatch',
+    taskTitle:'子任务 qa',model:'gpt-6.2-sol',effort:'xhigh',status:'completed',startedAt:childStart,endedAt:childEnd,
+    events:[{key:'start',at:childStart,kind:'start',label:'任务开始'},op('inspect',words('核对记录','Check records'),20000,920)]};
+   Object.assign(s,{id:'demo-parent',title:words('核对记录','Check records'),taskTitle:'任务：'+words('核对记录','Check records'),
+    turnId:'parent-turn',model:'gpt-6.2-astra',status:'completed',endedAt:childEnd+4000,lastActivityAt:childEnd+4000,
+    pending:[],children:[child],events:[
+     {key:'start',at:started,kind:'start',label:'任务开始'},
+     {...op('dispatch','spawn_agent',14000,245),spawnsAgent:true},
+     {key:'message',at:childStart+42000,kind:'activity',label:'收到子智能体 qa 的消息'},
+     {key:'final',at:childEnd+1000,kind:'activity',label:'收到子智能体 qa 的最终回复'}
+    ]});
+  }
   const window=(remaining,hours)=>({available:true,remainingPercent:remaining,updatedAt:now,resetAt:now+hours*3600000,source:'official'});
   const round=(id,title,percent,status)=>({id,title,startAt:started-(id==='current'?0:300000),status,fiveHour:{percent},weekly:{percent:id==='current'?0:1},overlap:false});
   return {serverNow:now,lastCheckedAt:now,pollMs:4,source:'本机会话 JSONL + 只读 SQLite',discoveryError:null,latestSessionId:s.id,internalSessionCount:3,sessions:[{id:s.id,title:s.title,mtime:now}],state:s,turns:[],
@@ -28,10 +44,10 @@ export async function startDemo(){
  }
  const server=http.createServer((req,res)=>{
   const u=new URL(req.url,'http://127.0.0.1');const json=value=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
-  if(u.pathname==='/demo/config'){language=u.searchParams.get('lang')==='en'?'en':'zh-CN';returned=u.searchParams.get('returned')==='1';returnedAt=returned?Date.now():null;updateError=u.searchParams.get('updateError')==='1';return json({checks});}
+  if(u.pathname==='/demo/config'){language=u.searchParams.get('lang')==='en'?'en':'zh-CN';returned=u.searchParams.get('returned')==='1';returnedAt=returned?Date.now():null;subagents=u.searchParams.get('subagents')==='1';updateError=u.searchParams.get('updateError')==='1';return json({checks});}
   if(u.pathname==='/api/state')return json(snapshot());
-  if(u.pathname==='/api/version')return json({version:fs.readFileSync(path.join(root,'VERSION'),'utf8').trim()});
-  if(u.pathname==='/api/update/check'){checks++;return json(updateError?{ok:false,error:'timeout'}:{ok:true,current:fs.readFileSync(path.join(root,'VERSION'),'utf8').trim(),latest:'v0.1.8',comparison:1,publishedAt:'2026-11-10T00:00:00Z',url:'https://github.com/ClencyX/codex-runtime-monitor/releases/latest'});}
+  if(u.pathname==='/api/version')return json({version});
+  if(u.pathname==='/api/update/check'){checks++;return json(updateError?{ok:false,error:'timeout'}:{ok:true,current:version,latest,comparison:compareVersions(latest,version),publishedAt:'2026-12-03T00:00:00Z',url:'https://github.com/ClencyX/codex-runtime-monitor/releases/latest'});}
   if(u.pathname==='/api/network-history'){
    const now=Date.now(),range=Number(u.searchParams.get('range'))||600;const points=Array.from({length:601},(_,i)=>({seq:i,at:now-600000+i*1000,receivedPerSecond:i>=310&&i<=330?null:12000+16000*Math.abs(Math.sin(i*.018))+6000*Math.abs(Math.sin(i*.13)),sentPerSecond:i>=310&&i<=330?null:1800+4000*Math.abs(Math.cos(i*.026)),partial:false}));
    return json({scope:'codex-proxy',status:'ready',epoch:'demo',reset:true,seq:600,serverNow:now,rangeSeconds:range,processId:u.searchParams.get('process')||'',points});
