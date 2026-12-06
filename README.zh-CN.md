@@ -2,7 +2,9 @@
 
 [English](README.md) · **简体中文**
 
-**v0.1.8** · Windows · 无 npm 依赖 · [更新记录](CHANGELOG.md) · [MIT](LICENSE)
+[![已发布版本](https://img.shields.io/github/v/release/ClencyX/codex-runtime-monitor?label=Release&color=007ec6)](https://github.com/ClencyX/codex-runtime-monitor/releases/latest) [![许可证：MIT](https://img.shields.io/badge/License-MIT-007ec6)](LICENSE) ![平台：Windows](https://img.shields.io/badge/Platform-Windows-007ec6) ![npm 依赖：零](https://img.shields.io/badge/npm_dependencies-zero-brightgreen)
+
+[更新记录](CHANGELOG.md)
 
 **Codex 一直显示“正在思考”时，看看这段等待期间实际记录了什么。**
 

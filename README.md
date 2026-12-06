@@ -2,7 +2,9 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**v0.1.8** · Windows · No npm dependencies · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/ClencyX/codex-runtime-monitor?label=Release&color=007ec6)](https://github.com/ClencyX/codex-runtime-monitor/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-007ec6)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-007ec6) ![npm dependencies: zero](https://img.shields.io/badge/npm_dependencies-zero-brightgreen)
+
+[Changelog](CHANGELOG.md)
 
 **When Codex keeps showing “Thinking,” see what was actually recorded while you waited.**
 
