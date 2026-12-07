@@ -75,17 +75,28 @@
   for(let i=tree.roots.length-1;i>=0;i--)stack.push({node:tree.roots[i],depth:0,isLast:i===tree.roots.length-1});
   while(stack.length){
    const row=stack.pop(),children=row.node.children;
-   row.expanded=children.length>0&&(expanded.has(row.node.event.key)?expanded.get(row.node.event.key):row.depth===0);
+   const key=row.node.expansionKey??row.node.event.key;
+   row.expanded=children.length>0&&(expanded.get(key)??(row.depth===0&&!row.node.historicalTurn));
    rows.push(row);
    if(row.expanded)for(let i=children.length-1;i>=0;i--)stack.push({node:children[i],depth:row.depth+1,isLast:i===children.length-1});
   }
   return rows;
  }
- function buildTimeline(turns,order='desc'){
+ function buildTimeline(turns,order='desc',latestTurnId=null){
   const nodes=new Map(),roots=[];let eventCount=0,operationCount=0,runningCount=0;
   for(const turn of turns){
    const prefix=(turn.id||'')+':'+(turn.turnId||turn.startedAt||'unknown')+':';
-   const tree=buildTree({...turn,events:(turn.events||[]).map(event=>({...event,key:prefix+event.key}))},order);
+   const historical=Boolean(latestTurnId && turn.turnId && turn.turnId!==latestTurnId);
+   const events=(turn.events||[]).map(event=>({...event,key:prefix+event.key}));
+   // A truncated older log can have records but no opening event. Keep it foldable.
+   const needsHeader=historical && events.length>0 && !events.some(event=>event.kind==='start');
+   if(needsHeader)events.unshift({key:prefix+'history-header',kind:'start',at:turn.startedAt??events[0].at});
+   const tree=buildTree({...turn,events},order);
+   if(needsHeader)tree.eventCount--;
+   if(historical)for(const node of tree.roots){
+    node.historicalTurn=true;
+    node.expansionKey=JSON.stringify([latestTurnId,node.event.key]);
+   }
    for(const [key,node] of tree.nodes)nodes.set(key,node);
    roots.push(...tree.roots);eventCount+=tree.eventCount;operationCount+=tree.operationCount;runningCount+=tree.runningCount;
   }

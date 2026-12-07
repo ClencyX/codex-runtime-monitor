@@ -133,7 +133,7 @@ const server=http.createServer((req,res)=>{
   const familyTurns=turns.map(turn=>withAgents(turn,entries,new Set([turn.id]),used));
   for(const id of agentTails.keys())if(!used.has(id))agentTails.delete(id);
   const currentTurn=familyTurns.at(-1)||state;
-  json(res,200,{turns:familyTurns,network:network.snapshot(),quota:quota.snapshot(selectedId),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
+  json(res,200,{turns:familyTurns,network:network.snapshot(),quota:quota.snapshot(selectedId,url.searchParams.has('quotaLimit')?{limit:Number(url.searchParams.get('quotaLimit')),offset:Number(url.searchParams.get('quotaOffset'))}:null),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
    latestSessionId:latestNormal?.id||null,internalSessionCount:sessions.filter(s=>s.isGuardianReview).length,
    sessions:choices.map(({id,title,mtime,isGuardianReview,isWorkAgent,parentId,agentName})=>({
     id,title:isWorkAgent&&!isGuardianReview?'子任务 '+(agentName||id.slice(0,8))+' · '+(entries.get(parentId)?.title||'父会话')+' ('+(parentId||'?')+')':title,

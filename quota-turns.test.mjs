@@ -155,6 +155,12 @@ test('partial and pending values are visible in both languages in history and th
     const row=get('quota-history').children[0];assert.equal(row.children[1].textContent,'5%*');
     assert.match(row.children[1].title,lang==='en'?/No opening reading/:/缺少开始读数/);
     assert.equal(row.children[2].textContent,'0%*');
+    assert.equal(row.children[3].textContent,'—');
+    const payload=f.ledger.snapshot(start+22000,'a');
+    payload.rounds[0].weeklyEstimate={percent:null,pending:true};
+    ui.render(payload);assert.equal(get('quota-history').children[0].children[3].textContent,lang==='en'?'Pending':'待结算');
+    payload.rounds[0].weeklyEstimate={percent:0.7,pending:true};
+    ui.render(payload);assert.equal(get('quota-history').children[0].children[3].textContent,'*0.70%');
   }
 });
 
@@ -169,4 +175,128 @@ test('new turns request boundary reads, coalescing bursts without polling once p
     now+=500;event('task_complete');await m.poll(entries);assert.equal(calls,2);
     now+=2600;await m.poll(entries);await m.refreshing;assert.equal(calls,3);assert.equal(m.snapshot('a').rounds[0].fiveHour.percent,0);
   }finally{m.stop();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('quota pages keep the current and previous summaries independent of the loaded rows',()=>{
+ const f=setup();
+ for(let i=0;i<105;i++){f.event(2*i,'task_started','t'+i);f.event(2*i+1,'task_complete','t'+i);}
+ const page=(offset,limit)=>f.ledger.snapshot(start+211,'a',{offset,limit});
+ const first=page(0,20),older=page(80,40);
+ assert.equal(first.rounds.length,20);assert.equal(first.roundPage.total,105);
+ assert.equal(older.rounds.length,25);assert.equal(older.rounds.at(-1).turnId,'t0');
+ assert.equal(older.currentRound.turnId,'t104');assert.equal(older.priorRound.turnId,'t103');
+ assert.equal(page(500,20).roundPage.offset,104);
+ assert.equal(f.ledger.snapshot(start+211,'a').rounds.length,100);
+});
+
+test('closed sequential turns share one weekly jump across sessions and survive restart',()=>{
+ const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,record){records.push(record);}};
+ const f=setup({journal}); f.point(0,20,10);
+ for (const [i,source,cached] of [[1,'a',80000],[5,'b',0]]) {
+  f.event(i,'task_started','one',source);
+  f.ledger.observe(source,usageEvent(i+1,'token_usage_record',{thread_id:source,turn_id:'one',turn_token_usage:counts(100000,5000,cached)}));
+  f.event(i+2,'task_complete','one',source); f.point(i+3,20,10);
+ }
+ assert.equal(f.row().weeklyEstimate.pending,true); f.point(9,21,11);
+ for(const ledger of [f.ledger,new QuotaLedger({now:()=>start+20,since:start,journal})]){
+  const a=ledger.snapshot(start+20,'a').rounds[0].weeklyEstimate;
+  const b=ledger.snapshot(start+20,'b').rounds[0].weeklyEstimate;
+  assert.equal(a.percent.toFixed(2),'0.28'); assert.equal(b.percent.toFixed(2),'0.72');
+  assert.equal(a.pending,false);assert.equal(a.percent+b.percent,1);
+ }
+});
+
+test('an interrupted turn without usage stays blank and does not block its peers',()=>{
+ const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,r){records.push(r);}};
+ const f=setup({journal}); f.point(0,0,10);
+ f.event(1,'task_started','stopped'); f.event(2,'task_started','peer','b');
+ const log=(source,turn,ms)=>f.ledger.observe(source,usageEvent(ms,'token_usage_record',{
+  thread_id:source,turn_id:turn,turn_token_usage:counts(100,0,0)}));
+ log('b','peer',3); f.point(5,0,11);
+ const peer=ledger=>ledger.snapshot(start+10,'b').rounds[0].weeklyEstimate.percent;
+ assert.equal(peer(f.ledger),null);
+ f.event(4,'turn_failed','stopped'); assert.equal(peer(f.ledger),null);
+ const abort=usageEvent(4,'event_msg',{type:'turn_aborted',reason:'interrupted',turn_id:'stopped'});
+ f.ledger.observe('a',abort);
+ const restored=new QuotaLedger({now:()=>start+10,since:start,journal});
+ for(const ledger of [f.ledger,restored]){
+  assert.equal(peer(ledger),1);
+  const row=ledger.snapshot(start+10,'a').rounds[0];
+  assert.equal(row.tokens,null);assert.equal(row.weeklyEstimate,null);
+ }
+ log('a','stopped',3);
+ assert.equal(peer(f.ledger),0.5);assert.equal(f.row('stopped').weeklyEstimate.percent,0.5);
+});
+
+test('weekly jumps use increments, mixed models, corrections, and renewal boundaries',()=>{
+ const f=setup(); f.point(0,0,5);f.event(1,'task_started','long');
+ const sample=(at,id,n,source='a')=>f.ledger.observe(source,usageEvent(at,'token_usage_record',{thread_id:source,turn_id:id,turn_token_usage:counts(n,0,0)}));
+ sample(2,'long',100);f.point(3,1,6);assert.equal(f.row('long').weeklyEstimate.percent,1);
+ f.event(4,'task_started','small','b');sample(5,'small',25,'b');sample(6,'long',125);
+ f.ledger.observe('b',usageEvent(4,'turn_context',{turn_id:'small',model:'gpt-6.2-astra'}));
+ f.point(7,2,8);assert.equal(f.row('long').weeklyEstimate.percent,1.4);
+ f.point(8,2,7,{official:true});assert.equal(f.row('long').weeklyEstimate.percent,1.2);
+ f.point(week+1,0,0,{s:week*2,official:true});assert.equal(f.row('long').weeklyEstimate.percent,1.2);
+});
+
+const counts=(input,output,cached)=>({input_tokens:input,output_tokens:output,cached_input_tokens:cached});
+const usageEvent=(at,type,payload)=>({timestamp:new Date(start+at).toISOString(),type,payload});
+
+test('native per-turn snapshots are idempotent, isolated across threads and survive restart',()=>{
+ const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,record){records.push(record);}};
+ const f=setup({journal});
+ f.event(0,'task_started','shared','parent');
+ f.event(1,'task_started','shared','child');
+ f.tick(200);
+ const observe=(source,at,thread,usage)=>f.ledger.observe(source,usageEvent(at,'token_usage_record',{
+  turn_id:'shared',thread_id:thread,session_id:'parent',turn_token_usage:usage,thread_token_usage:counts(98765,432,99)
+ }));
+ observe('parent',20,'parent',counts(70,9,12));
+ observe('child',21,'child',counts(30,3,0));
+ observe('parent',20,'parent',counts(70,9,12));
+ observe('parent',30,'parent',counts(80,12,19));
+ observe('parent',25,'parent',counts(75,10,18));
+ observe('parent',32,'child',counts(80,12,19));
+ f.ledger.observe('parent',usageEvent(35,'event_msg',{type:'token_count',info:{total_token_usage:counts(100,40,2),last_token_usage:counts(100,40,2)}}));
+ f.event(100,'task_complete','shared','parent');
+ for(const ledger of [f.ledger,new QuotaLedger({now:()=>start+200,since:start,journal})]){
+  assert.deepEqual(ledger.snapshot(start+200,'parent').rounds[0].tokens,{input:80,output:12,cached:19});
+  assert.deepEqual(ledger.snapshot(start+200,'child').rounds[0].tokens,{input:30,output:3,cached:0});
+ }
+});
+
+test('legacy tokens use a single thread baseline and keep missing evidence distinct from zero',()=>{
+ const f=setup();
+ const point=(at,total,last)=>{f.tick(at);f.ledger.observe('a',usageEvent(at,'event_msg',{type:'token_count',info:{total_token_usage:total,last_token_usage:last}}));};
+ f.event(1,'task_started','first');
+ point(2,counts(40,12,8),counts(2,1,0)); // Log began after an unknown baseline.
+ assert.equal(f.row('first').tokens,null);
+ f.event(3,'task_complete','first');f.event(4,'task_started','second');
+ point(5,counts(140,32,18),counts(100,20,10));
+ point(6,counts(140,32,18),counts(100,20,10));
+ assert.deepEqual(f.row('second').tokens,{input:100,output:20,cached:10});
+ point(7,counts(145,39,18),counts(5,7,0));
+ assert.deepEqual(f.row('second').tokens,{input:105,output:27,cached:10});
+ point(8,counts(3,0,1),counts(3,0,1)); // Counter was reset.
+ assert.equal(f.row('second').tokens,null);
+ f.event(9,'task_started','zero');
+ point(10,counts(3,0,1),counts(0,0,0));
+ assert.deepEqual(f.row('zero').tokens,{input:0,output:0,cached:0});
+});
+
+test('selected history recovers a native turn whose start precedes the tail and keeps newer live usage',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'quota-token-history-'));
+ const file=path.join(dir,'a.jsonl'),entry={id:'a',file};
+ const m=new QuotaMonitor(dir,{now:()=>start+50000});
+ const record=(at,n)=>usageEvent(at,'token_usage_record',{thread_id:'a',turn_id:'large',turn_token_usage:counts(n,15,6)});
+ try{
+  fs.writeFileSync(file,[usageEvent(0,'event_msg',{type:'task_started',turn_id:'large'}),usageEvent(1,'response_item',{type:'function_call_output',output:'x'.repeat(9*1048576)}),record(2,100)].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  await m.poll([entry],'a');
+  fs.appendFileSync(file,[record(4,125),usageEvent(5,'event_msg',{type:'task_complete',turn_id:'large'})].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  for(let i=0;i<6;i++)await m.poll([entry],'a');
+  const row=m.snapshot('a').rounds[0];
+  assert.equal(row.status,'completed');
+  assert.equal(row.startAt,start);
+  assert.deepEqual(row.tokens,{input:125,output:15,cached:6});
+ }finally{m.stop();fs.rmSync(dir,{recursive:true,force:true});}
 });

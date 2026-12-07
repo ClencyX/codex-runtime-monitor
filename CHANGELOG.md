@@ -1,5 +1,35 @@
 # Changelog / 更新记录
 
+## v0.1.10 — 2026-12-08
+
+### What's new
+
+1. Account Quota Records shows input, output and cached input tokens for each turn. **Show tokens** toggles all three columns. The table uses centered cells and gives more room to the task name and weekly quota.
+2. Each observed weekly quota decrease is shared across local turns in proportion to their weighted token usage, even when turns overlap across sessions or several short turns finish before the next decrease. Estimates show two decimal places and an asterisk. A turn stopped before reporting any tokens shows a dash and lets other turns settle. The estimate assumes all quota usage comes from this machine.
+   - For each turn in a settlement interval, use token **increments**: `W = M × [(input − cached input) + 0.05 × cached input + 5 × output]`. Input includes cached input. The model factor `M` is 4 for `gpt-6.2-astra` and 1 for other models.
+   - `Estimated weekly use per turn = Σ (interval drop in percentage points × turn weight W / total weight of all local turns in that interval)`. For example, if the quota drops by 1 percentage point and a turn accounts for one quarter of the weight, its share is 0.25 percentage points. The coefficients are local estimation assumptions.
+3. Reduce memory use in the Codex Runtime Monitor window.
+   - The current session’s turn table loads 20 rows initially and keeps at most 40 rows rendered as you scroll. Older records remain available.
+   - Recent Activity automatically opens the newest turn in each session and collapses earlier turns. Expand an older turn to read its activity.
+4. Drag the bottom edge of the quota, connection and recent activity panels to give their tables more space. Each panel remembers its height. It starts at its original expanded height and stops growing when all rows fit or the panel reaches twice that height, whichever comes first.
+
+![Current session turn records with token columns and weekly estimates (demo data)](docs/images/turn-records-v0.1.10-en.png)
+
+---
+
+### 更新内容
+
+1. 账户额度记录新增每轮输入、输出和缓存输入 Token。「显示 Token」开关统一控制三列。表头与内容居中，重新分配了任务、备注和周额度消耗列的宽度。
+2. 每次观测到周额度下降，按同一区间内各轮的加权 Token 比例分摊，支持跨会话并行，也支持连续多个小任务共用一次降幅。预估周耗保留两位小数，以星号标识。明确叫停且没有 Token 记录的轮次显示「—」，其余轮次照常结算。估算仅在额度消耗均来自本机时有参考意义。
+   - 每个结算区间取本轮的 Token **增量**计算权重：`W = M × [(输入 − 缓存输入) + 0.05 × 缓存输入 + 5 × 输出]`。输入已包含缓存输入。模型系数 `M` 对 `gpt-6.2-astra` 取 4，其他模型取 1。
+   - `本轮预估周耗 = Σ（区间周额度降幅 × 本轮区间权重 W ÷ 同区间本机所有轮次权重之和）`。例如，周额度下降 1 个百分点，本轮占区间总权重的四分之一，就分得 0.25 个百分点。上述系数均为本地估算假设。
+3. 降低 Codex 运行监控窗口的内存占用。
+   - 当前会话每轮记录首批加载 20 行，滚动时按需加载，表格中最多保留 40 行。更早的记录仍可回看。
+   - 每个会话的「最近活动」自动展开最新一轮，之前轮次自动折叠，点击即可回看。
+4. 账户额度记录、连接记录和最近活动面板支持拖动底边调高，仅表格或列表区域随之伸长，各面板分别记住高度。原展开高度为下限，全部记录可见或面板达到原高度两倍时停止拉伸，以先达到者为准。
+
+![当前会话每轮记录，含 Token 三列和预估周耗（演示数据）](docs/images/turn-records-v0.1.10-zh.png)
+
 ## v0.1.8 — 2026-12-03
 
 ### What's new

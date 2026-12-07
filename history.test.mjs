@@ -13,6 +13,26 @@ const start=(id,ms=0)=>rec('event_msg',{type:'task_started',turn_id:id},ms);
 const user=(text,ms=10)=>rec('response_item',{type:'message',role:'user',content:[{type:'input_text',text}]},ms);
 const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)||null,setItem:(key,value)=>data.set(key,value)};};
 
+test('older turns fold in either order and manual reopening lasts until the next turn',()=>{
+ const makeTurn=(id,at)=>({id:'session',turnId:id,startedAt:at,events:[
+  {key:'start',kind:'start',at},{key:'detail',kind:'activity',at:at+1}]});
+ const turns=[makeTurn('a',1),makeTurn('b',3)];
+ for(const order of ['asc','desc']){
+  const tree=buildTimeline(turns,order,'b'), rows=visibleRows(tree);
+  assert.equal(rows.length,3);
+  const old=rows.find(r=>r.node.event.key==='session:a:start');
+  assert.equal(old.expanded,false);
+  const choices=new Map([[old.node.expansionKey,true]]);
+  assert.equal(visibleRows(tree,choices).length,4);
+  const next=buildTimeline([...turns,makeTurn('c',5)],order,'c');
+  assert.equal(visibleRows(next,choices).length,4);
+ }
+ const partial={...turns[0],events:turns[0].events.slice(1)};
+ const tree=buildTimeline([partial,turns[1]],'desc','b');
+ assert.equal(tree.eventCount,3);
+ assert.equal(visibleRows(tree).length,3);
+});
+
 test('49 distinct model items are 49 rows across all three duplicate streams',()=>{
  const s=blankState();reduceRecord(s,start('t'));
  for(let i=0;i<49;i++){

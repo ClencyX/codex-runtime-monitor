@@ -6,7 +6,7 @@ import {compareVersions} from '../update.mjs';
 import {blankState} from '../monitor-core.mjs';
 const root=path.resolve(import.meta.dirname,'..');
 export async function startDemo(){
- const version=fs.readFileSync(path.join(root,'VERSION'),'utf8').trim(),latest='v0.1.8';
+ const version=fs.readFileSync(path.join(root,'VERSION'),'utf8').trim(),latest='v'+version;
  const started=Date.now()-195000;let returned=false,returnedAt=null,checks=0,language='zh-CN',updateError=false,subagents=false;
  const words=(zh,en)=>language==='en'?en:zh;
  function snapshot(){
@@ -37,9 +37,18 @@ export async function startDemo(){
     ]});
   }
   const window=(remaining,hours)=>({available:true,remainingPercent:remaining,updatedAt:now,resetAt:now+hours*3600000,source:'official'});
-  const round=(id,title,percent,status)=>({id,title,startAt:started-(id==='current'?0:300000),status,fiveHour:{percent},weekly:{percent:id==='current'?0:1},overlap:false});
+  const exampleTurns = [
+   [words('检查连接并运行验证','Verify network connections'), 'running', 1, 1, 0.28, 24800, 18000, 960],
+   [words('整理会话活动记录','Review session activity'), 'completed', 3, 1, 0.72, 57600, 38400, 3200],
+   [words('核对额度读数','Check quota readings'), 'completed', 1, 0, 0.16, 12300, 9500, 540],
+   [words('取消的检查','Cancelled check'), 'terminated', 0, 0, null, null, null, null]
+  ];
+  const rounds = exampleTurns.map(([title,status,five,week,share,input,cached,output], i) => ({
+   id:'turn-'+i, title, status, startAt:started-i*300000, fiveHour:{percent:five}, weekly:{percent:week},
+   weeklyEstimate:share===null?null:{percent:share}, tokens:input===null?null:{input,cached,output}, overlap:i<2
+  }));
   return {serverNow:now,lastCheckedAt:now,pollMs:4,source:'本机会话 JSONL + 只读 SQLite',discoveryError:null,latestSessionId:s.id,internalSessionCount:3,sessions:[{id:s.id,title:s.title,mtime:now}],state:s,turns:[],
-   quota:{windows:{fiveHour:window(76,2.4),weekly:window(9,59)},rounds:[round('current',words('检查连接并运行验证','Inspect connection and run verification'),1,'running'),round('previous',words('检查并整理活动记录','Review and organize activity records'),3,'completed')],refreshAvailable:true},
+   quota:{windows:{fiveHour:window(76,2.4),weekly:window(9,59)},rounds,refreshAvailable:true},
    network:{scope:'codex-proxy',status:'ready',sampledAt:now,receivedPerSecond:28560,sentPerSecond:3210,totalReceived:6357400,totalSent:762300,processes:[{id:'4242:demo',pid:4242,running:true,status:'ready',receivedPerSecond:28560,sentPerSecond:3210,totalReceived:6357400,totalSent:762300}]}};
  }
  const server=http.createServer((req,res)=>{
@@ -47,7 +56,7 @@ export async function startDemo(){
   if(u.pathname==='/demo/config'){language=u.searchParams.get('lang')==='en'?'en':'zh-CN';returned=u.searchParams.get('returned')==='1';returnedAt=returned?Date.now():null;subagents=u.searchParams.get('subagents')==='1';updateError=u.searchParams.get('updateError')==='1';return json({checks});}
   if(u.pathname==='/api/state')return json(snapshot());
   if(u.pathname==='/api/version')return json({version});
-  if(u.pathname==='/api/update/check'){checks++;return json(updateError?{ok:false,error:'timeout'}:{ok:true,current:version,latest,comparison:compareVersions(latest,version),publishedAt:'2026-12-03T00:00:00Z',url:'https://github.com/ClencyX/codex-runtime-monitor/releases/latest'});}
+  if(u.pathname==='/api/update/check'){checks++;return json(updateError?{ok:false,error:'timeout'}:{ok:true,current:version,latest,comparison:compareVersions(latest,version),publishedAt:'2026-12-08T00:00:00Z',url:'https://github.com/ClencyX/codex-runtime-monitor/releases/latest'});}
   if(u.pathname==='/api/network-history'){
    const now=Date.now(),range=Number(u.searchParams.get('range'))||600;const points=Array.from({length:601},(_,i)=>({seq:i,at:now-600000+i*1000,receivedPerSecond:i>=310&&i<=330?null:12000+16000*Math.abs(Math.sin(i*.018))+6000*Math.abs(Math.sin(i*.13)),sentPerSecond:i>=310&&i<=330?null:1800+4000*Math.abs(Math.cos(i*.026)),partial:false}));
    return json({scope:'codex-proxy',status:'ready',epoch:'demo',reset:true,seq:600,serverNow:now,rangeSeconds:range,processId:u.searchParams.get('process')||'',points});

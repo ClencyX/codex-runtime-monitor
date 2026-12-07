@@ -11,6 +11,7 @@ if(!edge)throw Error('Microsoft Edge is required to render documentation screens
 const out=path.join(import.meta.dirname,'images');fs.mkdirSync(out,{recursive:true});
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'codex-monitor-docs-')),demo=await startDemo();
 const child=spawn(edge,['--headless=new','--hide-scrollbars','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--remote-debugging-port=0','--remote-allow-origins=http://localhost',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
+const quotaOnly=process.argv.includes('--quota-only');
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));let ws,seq=0;const pending=new Map(),errors=[],remote=[];
 try{
  let port;for(let i=0;i<100;i++){try{port=fs.readFileSync(path.join(profile,'DevToolsActivePort'),'utf8').split('\n')[0];break;}catch{await sleep(100);}}if(!port)throw Error('Edge debugging startup timeout');
@@ -26,15 +27,21 @@ try{
   await fetch(demo.url+'/demo/config?lang='+language);await send('Page.navigate',{url:demo.url});await waitFor('!!globalThis.CodexMonitorI18n');
   await run(`localStorage.clear();sessionStorage.clear();localStorage.setItem('codex-monitor-language',${JSON.stringify(language)});localStorage.setItem('codex-monitor-theme',${JSON.stringify(theme)});`);
   await send('Page.reload');await waitFor(`document.getElementById('status')?.textContent===${JSON.stringify(language==='en'?'Running':'运行中')}&&document.querySelector('.traffic-line:not(.traffic-gap)')?.getAttribute('d')?.length>10`);
+  if(quotaOnly){
+   await send('Emulation.setDeviceMetricsOverride',{width:1024,height:1000,deviceScaleFactor:2,mobile:false});
+   await waitFor("document.querySelector('#quota-token-toggle').checked && document.querySelectorAll('#quota-history tr').length===4 && document.querySelector('#quota-history').innerText.includes('*0.28%')");
+   assert.equal(await run("document.querySelector('#quota-table-scroll').scrollWidth <= document.querySelector('#quota-table-scroll').clientWidth + 1"),true);
+   await shot('turn-records-v0.1.10-'+suffix+'.png','#quota-history-panel');
+   continue;
+  }
   await run(`document.querySelector('#retries-toggle').click();for(const b of document.querySelectorAll('#events .event-toggle'))if(b.getAttribute('aria-expanded')==='false')b.click();`);await sleep(150);
   assert.equal(demo.checks,language==='en'?2:0,'page load must not check updates');
   const overflow=await run('({page:document.documentElement.scrollWidth>innerWidth,panels:[...document.querySelectorAll(".panel")].filter(n=>!n.hidden).length})');assert.equal(overflow.page,false);assert.equal(overflow.panels,7);
   await shot('overview-'+suffix+'.png');await shot('connections-'+suffix+'.png','#tools-panel');await shot('traffic-'+suffix+'.png','#network-panel');await shot('quota-expanded-'+suffix+'.png','#quota-panel');
   await run(`document.querySelector('#quota-panel .panel-toggle').click()`);await shot('quota-collapsed-'+suffix+'.png','#quota-panel');await run(`document.querySelector('#quota-panel .panel-toggle').click();document.querySelector('#panel-order-toggle').click()`);await shot('arrange-'+suffix+'.png','#panel-order-settings');await run(`document.querySelector('#panel-order-toggle').click();document.querySelector('#update-check').click()`);await waitFor('!document.querySelector("#update-details").hidden');const sample=await run("document.querySelector('#update-status').textContent");
-  assert.ok(sample.includes('v0.1.8'));
-  if(await run("document.querySelector('#app-version').textContent.endsWith('v0.1.8')")){
-   assert.equal(await run("document.querySelector('#update-status').dataset.state"),'current');
-  }
+  const shownVersion=await run("document.querySelector('#app-version').textContent.match(/v[0-9.]+/)[0]");
+  assert.ok(sample.includes(shownVersion));
+  assert.equal(await run("document.querySelector('#update-status').dataset.state"),'current');
   await shot('updates-'+suffix+'.png','.update-section');
   // Browser UI checks: narrow viewport and a failed update request, then language switching.
   await send('Emulation.setDeviceMetricsOverride',{width:390,height:1000,deviceScaleFactor:1,mobile:false});assert.equal(await run('document.documentElement.scrollWidth>innerWidth'),false);
@@ -64,7 +71,7 @@ try{
   }
  }
  assert.deepEqual(errors,[],'browser exceptions');assert.deepEqual(remote,[],'documentation fixture must stay local');
- console.log(JSON.stringify({screenshots:16,animations:2,updateChecks:demo.checks,browserErrors:errors.length,remoteRequests:remote.length}));
+ console.log(JSON.stringify({screenshots:quotaOnly?2:16,animations:quotaOnly?0:2,updateChecks:demo.checks,browserErrors:errors.length,remoteRequests:remote.length}));
  await send('Browser.close');
 }finally{
  ws?.close();if(child.exitCode===null){child.kill();await Promise.race([new Promise(resolve=>child.once('exit',resolve)),sleep(3000)]);}await new Promise(resolve=>demo.server.close(resolve));

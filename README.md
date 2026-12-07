@@ -93,7 +93,9 @@ The collapsed summary retains **this turn's usage, the last turn's usage and bot
 
 Quota combines local snapshots with official account reads. Routine checks run about once a minute. New turns also request a reading at the start and end. Automatic requests share in-flight work and are spaced at least three seconds apart. **Refresh quota** has a five-second cooldown.
 
-The selected session shows up to 100 turns of **observed account usage**. Other sessions and devices may contribute. New turns track the 5-hour and weekly windows independently and add the observed portions across resets. `0%` means two readings showed no percentage-point change. An asterisk marks partial coverage, a post-completion reading or a correction. Hover for details. “Sampling…” waits for evidence and `—` indicates insufficient data. The activation time and eight days of readings and turn boundaries are kept locally under `cache/codex-runtime-monitor/quota-v2/` in the Codex home directory.
+Use **Show tokens** beside the table to see input, output and cached input for each turn. Input includes cached tokens. A dash indicates that the log has insufficient usage data.
+
+Scroll through the selected session to see each turn’s **observed account usage**. Other sessions and devices may contribute. New turns track the 5-hour and weekly windows independently and add the observed portions across resets. `0%` means two readings showed no percentage-point change. An asterisk marks partial coverage, a post-completion reading or a correction. Hover for details. “Sampling…” waits for evidence and `—` indicates insufficient data. The activation time and eight days of readings and turn boundaries are kept locally under `cache/codex-runtime-monitor/quota-v2/` in the Codex home directory.
 
 ### Connection retries, failures and transport fallbacks
 

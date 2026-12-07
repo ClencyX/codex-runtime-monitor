@@ -7,6 +7,37 @@ let windowStorage;try{windowStorage=sessionStorage;}catch{windowStorage={getItem
 const windowHistory=new CodexMonitorActivity.WindowHistory(windowStorage);
 let activityTurns=[];
 const quotaView=new CodexMonitorQuotaView($,I18n);
+const quotaBatch=20,quotaScroll=$('quota-table-scroll');
+let quotaScope='',quotaOffset=0,quotaLimit=quotaBatch;
+function resetQuotaPage(scope){
+ quotaScope=scope;quotaOffset=0;quotaLimit=quotaBatch;quotaScroll.scrollTop=0;
+}
+function checkQuotaPage(){
+ const page=current?.quota?.roundPage;
+ if(page && quotaOffset>=page.total && page.offset===Math.max(0,page.total-1))quotaOffset=page.offset;
+ if(!page||isPanelCollapsed('quota-panel')||!quotaScroll.clientHeight||
+    page.limit!==quotaLimit||page.offset!==quotaOffset)return;
+ if(quotaScroll.scrollTop<48 && quotaOffset>0){
+  quotaOffset=Math.max(0,quotaOffset-quotaBatch);
+ }else if(quotaScroll.scrollHeight-quotaScroll.clientHeight-quotaScroll.scrollTop<48 && page.offset+page.limit<page.total){
+  if(quotaLimit===quotaBatch)quotaLimit=2*quotaBatch;
+  else quotaOffset=Math.min(quotaOffset+quotaBatch,page.total-quotaLimit);
+ }else return;
+ poll();
+}
+quotaScroll.addEventListener('scroll',checkQuotaPage,{passive:true});
+new ResizeObserver(checkQuotaPage).observe(quotaScroll);
+const tokenToggle=$('quota-token-toggle');
+const tokenVisibilityKey='codex-monitor-show-quota-tokens';
+try{tokenToggle.checked=localStorage.getItem(tokenVisibilityKey)!=='false';}catch{}
+function showTokenColumns(){
+ $('quota-history-panel').classList.toggle('hide-tokens',!tokenToggle.checked);
+}
+showTokenColumns();
+tokenToggle.addEventListener('change',()=>{
+ showTokenColumns();
+ try{localStorage.setItem(tokenVisibilityKey,String(tokenToggle.checked));}catch{}
+});
 
 const panelIds=['task-panel','quota-panel','tools-panel','network-panel','plan-panel','activity-panel'],collapsedPanels=new Set(),panelScrollPositions=new Map();
 try{const saved=JSON.parse(windowStorage.getItem('codex-monitor-panel-collapse')||'[]');if(Array.isArray(saved))for(const id of saved)if(panelIds.includes(id))collapsedPanels.add(id);}catch{}
@@ -19,6 +50,7 @@ function setPanelExpanded(panel,expanded,persist=false){
  button.querySelector('.panel-chevron').textContent=expanded?'▾':'▸';
  button.title=t((expanded?'收起':'展开')+button.textContent.replace(/[▾▸]/g,'').trim());
  if(expanded)for(const {element,top,left} of panelScrollPositions.get(panel.id)||[]){element.scrollTop=top;element.scrollLeft=left;}
+ if(!expanded&&panel.id==='quota-panel')resetQuotaPage(quotaScope);
  if(!expanded&&panel.id==='network-panel')trafficChart.hideTooltip();
  if(persist)try{windowStorage.setItem('codex-monitor-panel-collapse',JSON.stringify([...collapsedPanels]));}catch{}
 }
@@ -116,7 +148,7 @@ $('events').addEventListener('scroll',updateActivityFollow,{passive:true});
 $('events').addEventListener('click',event=>{
  const button=event.target.closest('.event-toggle');if(!button||!$('events').contains(button))return;
  const row=renderedRows.find(entry=>entry.node.event.key===button.dataset.key);if(!row)return;
- expandedEvents.set(button.dataset.key,!row.expanded);saveExpansion();followActivity=false;lastEvents='';if(current?.state)renderEvents(current.state);
+ expandedEvents.set(row.node.expansionKey??button.dataset.key,!row.expanded);saveExpansion();followActivity=false;lastEvents='';if(current?.state)renderEvents(current.state);
 });
 $('events-latest').addEventListener('click',()=>scrollToLatest());
 $('events-order').addEventListener('click',()=>{
@@ -175,19 +207,19 @@ function renderEvents(s){
  if(scope!==eventScope){eventScope=scope;eventNodes.clear();list.replaceChildren();expandedEvents=selectExpansion(scope);eventTree=null;renderedRows=[];followActivity=true;lastEvents='';}
  activityTurns=windowHistory.remember(s,current?.turns||[]);
  if(isPanelCollapsed('activity-panel')){
-  const tree=CodexMonitorActivity.buildTimeline(activityTurns,activityOrder);text('events-count',tree.eventCount+' 条'+(tree.runningCount?' · 运行中 '+tree.runningCount:''));return;
+  const tree=CodexMonitorActivity.buildTimeline(activityTurns,activityOrder,s.turnId);text('events-count',tree.eventCount+' 条'+(tree.runningCount?' · 运行中 '+tree.runningCount:''));return;
  }
- const eventKey=activityOrder+':'+JSON.stringify([activityTurns,[...expandedEvents]]),now=Date.now()+offset;
+ const eventKey=activityOrder+':'+JSON.stringify([s.turnId,activityTurns,[...expandedEvents]]),now=Date.now()+offset;
  updateActivityOrderControls(s);
  if(eventKey===lastEvents){for(const row of renderedRows)if(row.node.groupRunning)updateEventRow(eventNodes.get(row.node.event.key),row,now);return;}lastEvents=eventKey;
  const viewportTop=list.getBoundingClientRect().top;
  const anchor=followActivity?null:Array.from(list.children).find(el=>el.getBoundingClientRect().bottom>viewportTop+1);
  const anchorOffset=anchor?anchor.getBoundingClientRect().top-viewportTop:0;
  const oldScroll=list.scrollTop,stickToLatest=followActivity;
- eventTree=CodexMonitorActivity.buildTimeline(activityTurns,activityOrder);renderedRows=CodexMonitorActivity.visibleRows(eventTree,expandedEvents);
+ eventTree=CodexMonitorActivity.buildTimeline(activityTurns,activityOrder,s.turnId);renderedRows=CodexMonitorActivity.visibleRows(eventTree,expandedEvents);
  text('events-count',eventTree.eventCount+' 条'+(eventTree.runningCount?' · 运行中 '+eventTree.runningCount:''));
- const keys=new Set(eventTree.nodes.keys()),visible=new Set(renderedRows.map(row=>row.node.event.key));
- for(const [key,node] of eventNodes){if(!keys.has(key)){node.remove();eventNodes.delete(key);}}
+ const visible=new Set(renderedRows.map(row=>row.node.event.key));
+ for(const [key,node] of eventNodes){if(!visible.has(key)){node.remove();eventNodes.delete(key);}}
  for(const child of Array.from(list.children))if(!visible.has(child.dataset.eventKey))child.remove();
  for(let i=0;i<renderedRows.length;i++){
   const row=renderedRows[i],key=row.node.event.key;let li=eventNodes.get(key);
@@ -296,7 +328,7 @@ function duration(ms){if(ms===null||!Number.isFinite(ms))return '—';const s=Ma
 function short(ms){return CodexMonitorActivity.formatDuration(ms);}
 function text(id,value){const node=$(id);node.dataset.i18nSource=String(value??'');node.textContent=t(value);}
 function safeOption(title,id,internal=false){const option=document.createElement('option');option.value=id;option.textContent=internal?`${t('内部审查')} · ${title} (${id.slice(0,8)})`:t(title);return option;}
-function stateUrl(id=selected){const params=new URLSearchParams();if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
+function stateUrl(id=selected){const params=new URLSearchParams();params.set('quotaLimit',String(isPanelCollapsed('quota-panel')?2:id===quotaScope?quotaLimit:quotaBatch));if(id===quotaScope&&quotaOffset)params.set('quotaOffset',String(quotaOffset));if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
 $('quota-refresh').addEventListener('click',async()=>{const button=$('quota-refresh');button.disabled=true;try{const response=await fetch('/api/quota/refresh',{method:'POST',headers:{'X-Monitor-Action':'refresh-quota'}});if(!response.ok&&response.status!==429)throw Error();await poll();}catch{text('quota-status','额度刷新失败，请稍后重试');}finally{button.disabled=false;}});
 try{$('show-internal').checked=localStorage.getItem('codex-monitor-show-internal')==='true';}catch{}
 $('show-internal').addEventListener('change',()=>{try{localStorage.setItem('codex-monitor-show-internal',String($('show-internal').checked));}catch{}generation++;stateController?.abort();lastOptions='';poll();});
@@ -342,7 +374,11 @@ async function poll(){if(stopped||busy)return;busy=true;const requestGeneration=
  }catch{if(requestGeneration===generation){online=false;showOffline('连接不到本机监控服务或读取超时。下方是最后一次读取的记录，不能代表 Codex 的最新状态。');text('health','监控连接中断');}}finally{clearTimeout(timeout);if(stateController===controller)stateController=null;busy=false;}}
 function render(){
  checkStateFreshness();
- quotaView.render(current?.quota,online,Date.now()+offset);
+ const scope=current?.state?.id??'';
+ if(scope!==quotaScope)resetQuotaPage(scope);
+ quotaView.render(current?.quota,online,Date.now()+offset,!isPanelCollapsed('quota-panel'));
+ if(current?.quota?.roundPage && quotaScroll.clientHeight && quotaScroll.scrollHeight===quotaScroll.clientHeight)checkQuotaPage();
+
  renderNetwork(current?.network);
  if(!current){updatePanelSummaries(null);return;}const s=current.state;if(!s){text('last-action',current.discoveryError||'尚未发现会话');text('status','等待会话');updatePanelSummaries(null);return;}
  const now=Date.now()+offset,active=s.status==='running',end=s.endedAt||now;
@@ -370,5 +406,68 @@ window.addEventListener('codex-monitor-language-change',()=>{
  for(const id of panelIds){const button=$(id).querySelector('.panel-toggle');button.title=t(isPanelCollapsed(id)?'展开':'收起')+' '+button.textContent.replace(/[▾▸]/g,'').trim();}
  render();
 });
+function initializeTableResize(view) {
+ const panel=view.closest('.panel'), handle=document.createElement('div');
+ const label='拖动调整表格高度';
+ handle.className='table-resize-handle';
+ handle.hidden=true;
+ handle.tabIndex=0;
+ handle.setAttribute('role','separator');
+ handle.setAttribute('aria-orientation','horizontal');
+ handle.setAttribute('aria-controls',view.id);
+ for(const attr of ['title','aria-label']){
+  handle.setAttribute(attr,t(label));
+  handle.setAttribute('data-i18n-'+attr,label);
+ }
+ panel.querySelector('.panel-body').appendChild(handle);
+ const key='codex-monitor-table-height-'+panel.id;
+ let preferred=0, applied=0, limit=0, frame=0, drag=null;
+ try{const saved=Number(localStorage.getItem(key));if(Number.isFinite(saved))preferred=Math.max(0,saved);}catch{}
+ function layout() {
+  frame=0;
+  if(!view.getClientRects().length){handle.hidden=true;return;}
+  const base=parseFloat(getComputedStyle(view).getPropertyValue('--table-height'));
+  const actual=view.getBoundingClientRect().height;
+  const originalPanel=panel.getBoundingClientRect().height-Math.max(0,actual-base);
+  // Include any horizontal scrollbar when testing whether every row fits.
+  const full=view.scrollHeight+view.offsetHeight-view.clientHeight;
+  limit=Math.max(0,Math.floor(Math.min(originalPanel,full-base)));
+  applied=Math.min(preferred,limit);
+  view.style.setProperty('--table-extra',applied+'px');
+  handle.hidden=limit===0;
+  handle.setAttribute('aria-valuemin',String(base));
+  handle.setAttribute('aria-valuemax',String(base+limit));
+  handle.setAttribute('aria-valuenow',String(base+applied));
+ }
+ function schedule(){if(!frame)frame=requestAnimationFrame(layout);}
+ function resize(value){preferred=Math.min(limit,Math.max(0,Math.round(value)));layout();}
+ function save(){try{localStorage.setItem(key,String(preferred));}catch{}}
+ handle.addEventListener('pointerdown',event=>{
+  if(event.button!==0 || !event.isPrimary || drag)return;
+  layout();drag={id:event.pointerId,y:event.clientY,extra:applied};
+  handle.setPointerCapture(event.pointerId);
+  handle.focus({preventScroll:true});event.preventDefault();
+ });
+ window.addEventListener('pointermove',event=>{
+  if(drag?.id===event.pointerId)resize(drag.extra+event.clientY-drag.y);
+ });
+ function endDrag(event){if(drag?.id===event.pointerId){drag=null;save();}}
+ window.addEventListener('pointerup',endDrag);
+ window.addEventListener('pointercancel',endDrag);
+ handle.addEventListener('lostpointercapture',endDrag);
+ handle.addEventListener('keydown',event=>{
+  const targets={ArrowUp:applied-24,ArrowDown:applied+24,Home:0,End:limit};
+  if(!Object.hasOwn(targets,event.key))return;
+  event.preventDefault();resize(targets[event.key]);save();
+ });
+ const observer=new ResizeObserver(schedule);
+ observer.observe(panel);observer.observe(view);
+ const table=view.querySelector('table');
+ if(table)observer.observe(table);
+ else new MutationObserver(schedule).observe(view,{childList:true});
+ schedule();
+}
+
 initializePanelCollapse();
+document.querySelectorAll('[data-table-resize]').forEach(initializeTableResize);
 setInterval(poll,1000);setInterval(render,1000);setInterval(tickActivityClocks,100);setInterval(pollNetworkHistory,1000);poll();pollNetworkHistory();
