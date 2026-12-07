@@ -73,7 +73,7 @@ Use **Exit monitor** or `停止监控.cmd` to stop the service. Closing only the
 - **Session relationships:** See which parent session a subagent belongs to and optionally show internal review sessions.
 - **Five-column activity table:** start time, duration, status, model and operation. Text is truncated to the actual column width; hover to read it in full.
 - **One row per call:** a live timer updates until the return is recorded, then the same row shows the final state and duration. Running groups stay on top in start order; other rows support either time order.
-- **Retained turns:** rounds observed by the window remain across later questions, refreshes and session switches. Branches use explicit parent identifiers, never guessed timing relationships.
+- **Retained turns:** turns observed by the window remain across later questions, refreshes and session switches. When a new turn starts, Recent Activity opens it and collapses earlier turns. Click an earlier turn to read its activity. Branches use explicit parent identifiers, never guessed timing relationships.
 - **Distinct end states:** completion, failure and termination remain separate, with a reason such as usage limit, manual pause or an inserted new turn when recorded. Incomplete timing stays unknown.
 - **Unconfirmed completion:** an interrupted script host without an outer-call return gets an “Unconfirmed” state and a notice suggesting that you stop the task in the IDE before continuing. A later return can repair the same row.
 
@@ -95,7 +95,9 @@ Quota combines local snapshots with official account reads. Routine checks run a
 
 Use **Show tokens** beside the table to see input, output and cached input for each turn. Input includes cached tokens. A dash indicates that the log has insufficient usage data.
 
-Scroll through the selected session to see each turn’s **observed account usage**. Other sessions and devices may contribute. New turns track the 5-hour and weekly windows independently and add the observed portions across resets. `0%` means two readings showed no percentage-point change. An asterisk marks partial coverage, a post-completion reading or a correction. Hover for details. “Sampling…” waits for evidence and `—` indicates insufficient data. The activation time and eight days of readings and turn boundaries are kept locally under `cache/codex-runtime-monitor/quota-v2/` in the Codex home directory.
+The table initially loads 20 turns and keeps up to 40 rows rendered as you scroll through older records. It shows each turn’s **observed account usage**. Other sessions and devices may contribute. New turns track the 5-hour and weekly windows independently and add the observed portions across resets. `0%` means two readings showed no percentage-point change. A trailing asterisk, as in `1%*`, marks partial coverage, a post-completion reading or a correction. Hover for details. “Sampling…” waits for evidence and `—` indicates insufficient data. The activation time and eight days of readings and turn boundaries are kept locally under `cache/codex-runtime-monitor/quota-v2/` in the Codex home directory.
+
+**Weekly est. ≈** shares each observed drop in weekly quota among local turns according to their weighted tokens for that interval, including concurrent turns in different sessions. A leading asterisk, as in `*0.28%`, marks an estimate. “Pending” means usage has been recorded and is waiting for the next quota drop. `—` means there is insufficient evidence. The estimate is meaningful only when all usage in that interval comes from this machine.
 
 ### Connection retries, failures and transport fallbacks
 
@@ -120,7 +122,7 @@ Coverage is limited to matched Codex proxy connections. It excludes unrelated pr
 [![Panel order settings with drag handles and up/down controls](docs/images/arrange-en.png)](docs/images/arrange-en.png)
 
 - Switch **Chinese / English** and light/dark themes in the top toolbar. Translation uses a local dictionary, without an external service. Session names, prompts and plan steps retain their original language.
-- Collapse any panel except the session selector. Collection and timing continue; expanding it restores reading positions.
+- Collapse any panel except the session selector. Collection and timing continue. Reopening Account quota returns the turn table to its newest records. Drag the bottom handle on the quota, connection records or recent activity table to show more rows. Each panel remembers its height.
 - Click **Arrange panels** to drag list items or panel handles, or use the up/down buttons and keyboard arrows on a focused handle. The session selector stays fixed at the top.
 - Theme, language and order persist in the browser and sync between windows on the same local address. Task history and disclosure use window-level storage, with an in-memory fallback.
 
@@ -167,7 +169,7 @@ flowchart LR
 
 **A quiet dashboard does not locate the bottleneck.** Missing or delayed events cannot distinguish uploading, remote queueing, model processing and connection waits. A healthy monitor means its local interface is refreshing.
 
-Initial reads are bounded to the last 8 MB of a session file; earlier boundaries may be unavailable. Window-retained history is not complete account history. The selector shows up to 50 ordinary sessions and optionally another 50 internal review sessions. PyCharm-local renames may differ from the Codex session titles used here.
+Initial reads are bounded to the last 8 MB of a session file; earlier boundaries may be unavailable. Window-retained history is not complete account history. By default, the selector lists up to 50 ordinary sessions and up to 50 subagent sessions. Enable **Show internal review sessions** to include up to 50 review sessions. PyCharm-local renames may differ from the Codex session titles used here.
 
 Client record formats can change; missing fields remain unknown or unavailable. Without explicit parent identifiers, a combined call cannot be reliably subdivided into inferred children.
 
