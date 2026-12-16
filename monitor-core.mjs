@@ -153,7 +153,12 @@ function receivedAgentMessage(s,p,at,ordinal){
 }
 export function reduceRecord(s,r){
  const p=r.payload||{},recordAt=timestamp(r.timestamp),at=Number.isFinite(recordAt)?recordAt:Date.now();
- if(r.type==='session_meta'){s.id=p.id||p.session_id||s.id;s.cwd=p.cwd||'';return;}
+ if(r.type==='session_meta'){
+  // A fork can replay its parent's session header after its own.
+  const id=p.id||p.session_id;
+  if(s.id&&id&&s.id!==id)return;
+  s.id=id||s.id;s.cwd=p.cwd||'';return;
+ }
  if(r.type==='turn_context'){
   const effort=p.effort||p.collaboration_mode?.settings?.reasoning_effort;
   if(p.model&&(!p.turn_id||p.turn_id===s.turnId))s.recordedModel={name:p.model,effort:effort||''};
@@ -288,7 +293,7 @@ export function reduceLog(s,row){
 }
 
 export class SessionTail{
- constructor(file,state,fromStart=false){this.fromStart=fromStart;this.file=file;this.state=state;this.turns=new Map();this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.dropping=false;this.logRevision=0;this.pendingLogs=new Map();this.logRoutes=null;}
+ constructor(file,state,fromStart=false,forkCreatedAt=null){this.forkCreatedAt=forkCreatedAt;this.inherited=false;this.fromStart=fromStart;this.file=file;this.state=state;this.turns=new Map();this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.dropping=false;this.logRevision=0;this.pendingLogs=new Map();this.logRoutes=null;}
  logStates(){if(!this.logRoutes)this.logRoutes=[...this.turns.values(),this.state].sort((a,b)=>(a.startedAt||0)-(b.startedAt||0));return this.logRoutes;}
  acceptLog(row,queue=true){
   const at=logTimestamp(row),turn=logTurn(row),states=this.logStates();
@@ -316,6 +321,13 @@ export class SessionTail{
  accept(record){
   this.logRoutes=null;
   const p=record.payload||{};
+  // Replayed events carry new file timestamps but retain their original
+  // task start in whole seconds. Do not select one as the worker's run.
+  if(Number.isFinite(this.forkCreatedAt)&&record.type==='event_msg'&&p.type==='task_started'){
+   const started=timestamp(p.started_at);
+   this.inherited=Number.isFinite(started)&&started+1000<this.forkCreatedAt;
+  }
+  if(this.inherited)return;
   const sourceTurn=record.type==='response_item'&&p.type==='agent_message'
    ?p.internal_chat_message_metadata_passthrough?.turn_id:record.type==='event_msg'?p.turn_id:null;
   if(sourceTurn&&sourceTurn!==this.state.turnId&&p.type!=='task_started'&&this.turns.has(sourceTurn)){
@@ -336,7 +348,7 @@ export class SessionTail{
  poll(){
   try{
    const size=fs.statSync(this.file).size;
-    if(size<this.offset){const keep={id:this.state.id,title:this.state.title};Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
+    if(size<this.offset){const keep={id:this.state.id,title:this.state.title};Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.inherited=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
    if(!this.initialized){this.offset=this.fromStart?0:Math.max(0,size-8*1024*1024);this.dropping=this.offset>0;this.initialized=true;}
    if(size>this.offset){const fd=fs.openSync(this.file,'r');try{let budget=12*1024*1024;while(this.offset<size&&budget>0){const b=Buffer.alloc(Math.min(1024*1024,size-this.offset,budget));const n=fs.readSync(fd,b,0,b.length,this.offset);if(!n)break;this.offset+=n;budget-=n;this.consume(this.decoder.write(b.subarray(0,n)));}}finally{fs.closeSync(fd);}}
    this.state.readError=null;
@@ -361,6 +373,8 @@ function sessionIdentity(file){
   const pathName=spawn?.agent_path||record.payload.agent_path;
   const identity={isGuardianReview:String(agent?.other||'').toLowerCase()==='guardian',
    createdAt:timestamp(record.payload.timestamp??record.timestamp),isWorkAgent:Boolean(spawn||record.payload.thread_source==='subagent'),parentId,
+   originalId:record.payload.forked_from_id?null:identifier(record.payload.id),
+   forked:!!parentId && record.payload.forked_from_id===parentId,
    agentName:typeof pathName==='string'?pathName.split('/').filter(Boolean).pop()?.slice(0,100):null};
   classificationCache.set(file,identity);return identity;
  }catch{return false;}finally{if(fd!==undefined)fs.closeSync(fd);}
@@ -373,16 +387,25 @@ export function latestStartedSession(sessions,starts){
   if(at>latestAt||latest&&at===latestAt&&session.id<latest.id){latest=session;latestAt=at;}
  }return latest;
 }
-export function visibleSessions(sessions,includeInternal=false,pinnedId=null,requestedId=null){
- const normal=sessions.filter(s=>!s.isGuardianReview&&!s.isWorkAgent).slice(0,50);
- const pinned=sessions.find(s=>s.id===pinnedId&&!s.isGuardianReview);
- if(pinned&&!normal.some(s=>s.id===pinnedId)){normal.pop();normal.unshift(pinned);}
- const agents=sessions.filter(s=>s.isWorkAgent&&!s.isGuardianReview).slice(0,50);
- normal.push(...agents.filter(agent=>!normal.some(entry=>entry.id===agent.id)));
- if(includeInternal)normal.push(...sessions.filter(s=>s.isGuardianReview).slice(0,50));
- const requested=sessions.find(s=>s.id===requestedId&&(includeInternal||!s.isGuardianReview));
- if(requested&&!normal.some(s=>s.id===requestedId))normal.push(requested);
- return normal.sort((a,b)=>b.mtime-a.mtime);
+export function visibleSessions(sessions,includeInternal=false,pinnedId=null,requestedId=null,includeSubtasks=false){
+ const normal=[],agents=[],reviews=[];
+ for(const session of sessions){
+  if(session.isGuardianReview){if(includeInternal)reviews.push(session);}
+  else if(session.isWorkAgent){if(includeSubtasks)agents.push(session);}
+  else normal.push(session);
+ }
+ // Keep the automatic and manual choices inside their own category limits.
+ const recent=(group,followId=null)=>{
+  const list=group.slice(0,50);
+  const keep=new Set([followId,requestedId]);
+  for(const id of keep){
+   if(!id)continue;
+   const entry=group.find(s=>s.id===id);
+   if(entry&&!list.includes(entry))list[list.findLastIndex(s=>!keep.has(s.id))]=entry;
+  }
+  return list;
+ };
+ return [...recent(normal,pinnedId),...recent(agents),...recent(reviews)].sort((a,b)=>b.mtime-a.mtime);
 }
 
 export function discoverSessions(home){

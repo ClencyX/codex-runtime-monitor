@@ -8,7 +8,7 @@
   document.documentElement.dataset.theme=theme;
   const button=document.getElementById('theme-toggle');
   const t=value=>globalThis.CodexMonitorI18n?.translate(value)||value;
-  if(button){button.setAttribute('aria-pressed',String(theme==='dark'));button.setAttribute('aria-label',t(theme==='dark'?'切换到浅色模式':'切换到深色模式'));button.title=t(theme==='dark'?'切换到浅色模式':'切换到深色模式');document.getElementById('theme-label').textContent=t(theme==='dark'?'浅色':'深色');}
+  if(button){button.setAttribute('aria-pressed',String(theme==='dark'));button.setAttribute('aria-label',t(theme==='dark'?'切换到浅色模式':'切换到深色模式'));button.title=t(theme==='dark'?'切换到浅色模式':'切换到深色模式');document.getElementById('theme-label').textContent=t(theme==='dark'?'切换到浅色模式':'切换到深色模式');}
  }
  function effective(){return preference||(system.matches?'dark':'light');}
  apply(effective());

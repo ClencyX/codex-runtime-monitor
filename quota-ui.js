@@ -1,7 +1,188 @@
 (function(root){
  'use strict';
+ const actualReason={
+  unavailable:'该会话暂无官方读数',error:'官方会话用量查询失败',interval:'本轮仅有时段差值，见上方时段明细',
+  disabled:'未启用官方会话用量查询',coverage:'本机会话记录不完整',baseline:'缺少本轮开始前的官方会话读数',
+  cycle:'周额度周期或统计口径不一致',ambiguous:'两次读数之间包含多轮任务',
+  incomplete:'官方会话用量数据不完整',correction:'官方会话读数发生变化，无法确认本轮用量',
+  pending:'等待官方数据覆盖本轮',available:'本轮前后两次官方会话读数之差'
+ };
+ function officialSummary(official,t,format,date){
+  if(!official?.enabled)return t(actualReason.disabled);
+  const status={loading:'正在查询官方会话用量',error:'官方会话用量查询失败',unavailable:'该会话暂无官方读数',partial:'数据不完整'};
+  const parts=[];
+  const state=official.stale?official.cachedStatus:official.status;
+  if(official.sessionReading){
+    const latest=official.sessionReading;
+    if(Number.isFinite(latest.percent))parts.push(t('官方会话累计')+' '+format(latest.percent));
+    if(latest.asOf)parts.push(t('统计截至')+' '+date(latest.asOf));
+    parts.push(t('账户查询已关闭，分组使用已核实的缓存'));
+    return parts.join(' · ');
+   }
+   if(official.stale)parts.push(t('刷新失败，显示本地缓存'));
+  if(['available','partial'].includes(state)&&Number.isFinite(official.percent))parts.push(t('官方会话累计')+' '+format(official.percent));
+  if(status[state])parts.push(t(status[state]));
+  if(!parts.length)parts.push(t(status.unavailable));
+  if(official.grouped)parts.push(t('按主从会话查询'));
+  if(state==='unavailable'||state==='partial'){
+   if(Number.isFinite(official.lastPercent))parts.push(t('上次有效累计')+' '+format(official.lastPercent));
+  }
+  if(official.historical&&Number.isFinite(official.percent))parts.push(t('历史累计，未计入本周新增'));
+  if(official.provisional)parts.push(t('暂缺周额度周期，未参与结算'));
+  if(official.asOf)parts.push(t('本批统计截至')+' '+date(official.asOf));
+  if(official.validAt && (official.validAt!==official.asOf || state!=='available'))parts.push(t('最近有效截至')+' '+date(official.validAt));
+  if(official.fetchedAt)parts.push(t(official.stale?'刷新失败时间':'本次查询')+' '+date(official.fetchedAt));
+  return parts.join(' · ');
+ }
+ function rollingLabel(policy,t){
+  const minutes=policy.lookbackMinutes;
+  return t('暂按回看 {h} 小时 {m} 分钟、入账延迟 {d} 分钟推算')
+   .replace('{h}',Math.floor(minutes/60)).replace('{m}',minutes%60).replace('{d}',policy.delayMinutes);
+ }
+ function estimateCoverage(known,count,incomplete,t){
+  const text=t('已有预估 {k}/{n} 轮').replace('{k}',known).replace('{n}',count);
+  return incomplete?text+' · '+t('其中 {n} 轮为部分预估').replace('{n}',incomplete):text;
+ }
+ function referenceNote(ref,t,date){
+  const label=ref.kind==='partial'?rollingLabel(ref,t):t('历史累计');
+  const parts=[label+' '+date(ref.fromAt)+' – '+date(ref.toAt),
+   estimateCoverage(ref.known,ref.count,ref.incomplete,t)];
+  if(ref.excluded)parts.push(t('另有 {n} 轮跨界或未确认').replace('{n}',ref.excluded));
+  return parts.join(' · ');
+ }
+ const groupKey=row=>row?.weeklyComparison?.anchorId??row?.referenceAnchor;
+ // Row spans cover only the rendered portion of a group, never a different session.
+ function visibleSpan(records,i){
+  const key=groupKey(records[i]);
+  if(!key || records[i].weeklyComparison?.count===1)return 1;
+  if(records[i].id!==key && groupKey(records[i-1])===key)return 0;
+  let j=i+1;
+  while(groupKey(records[j])===key && records[j].id!==key)j++;
+  return j-i;
+ }
+ function addTotal(cell,text,t,label='合计'){
+  const line=root.document.createElement('strong');
+  line.className='quota-total';
+  line.textContent=label?t(label)+' '+text:text;
+  cell.appendChild(line);
+ }
+ function addKnownTotal(cell,text,t){
+  const label=root.document.createElement('small');
+  label.className='quota-ref-label';
+  label.textContent=t('已知合计');
+  cell.appendChild(label);
+  addTotal(cell,text,t,null);
+ }
+ function bindQuotaHelp(get){
+  const host=get('quota-help'),button=get('quota-help-button'),popup=get('quota-help-popup');
+  if(!button?.addEventListener)return;
+  function place(){
+   const r=button.getBoundingClientRect();
+   const above=r.top,below=root.innerHeight-r.bottom;
+   const down=above<350&&below>above;
+   popup.classList.toggle('below',down);
+   popup.style.setProperty('--help-space',Math.max(64,(down?below:above)-20)+'px');
+  }
+  function show(){
+   if(!popup.hidden)return;
+   popup.hidden=false;button.setAttribute('aria-expanded','true');
+   place();popup.firstElementChild.scrollTop=0;
+   root.addEventListener('resize',place);
+   root.addEventListener('scroll',place);
+  }
+  function close(){
+   if(popup.hidden)return;
+   popup.hidden=true;button.setAttribute('aria-expanded','false');
+   root.removeEventListener('resize',place);
+   root.removeEventListener('scroll',place);
+  }
+  button.addEventListener('pointerenter',e=>{if(e.pointerType!=='touch')show();});
+  host.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')close();});
+  button.addEventListener('focus',()=>{if(button.matches(':focus-visible'))show();});
+  button.addEventListener('click',e=>{if(e.pointerType==='touch'&&!popup.hidden)close();else show();});
+  host.addEventListener('focusout',e=>{if(!host.contains(e.relatedTarget))close();});
+  root.document.addEventListener('pointerdown',e=>{if(!host.contains(e.target))close();});
+  root.document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!popup.hidden)close();});
+ }
+ function comparisonEstimate(group,format,t){
+  const total=group.estimate;
+  const valid=Number.isFinite(total?.percent)&&total.percent>=0&&!total.pending;
+  return {valid,estimated:valid?'*'+format(total.percent):total?.pending?t('待结算'):'—'};
+ }
+ // Keep the turn count in the header's normal type and emphasize only the sum.
+ function setQuotaSummary(element,count,total){
+  if(element.textContent===count+total)return;
+  if(!total){element.replaceChildren();return;}
+  const amount=root.document.createElement('strong');
+  amount.textContent=total;
+  element.replaceChildren(count,amount);
+ }
+ // Use the actual column's row span as the lifetime of both totals. The
+ // headers own the floating labels so column resizing and horizontal scrolling
+ // stay aligned without changing row heights or the paging scroll position.
+ function bindPinnedTotals(get){
+  const view=get('quota-table-scroll'),table=get('quota-round-table'),head=table?.tHead;
+  if(!head)return null;
+  const pins=['estimate','actual'].map(kind=>{
+   const pin=root.document.createElement('span');
+   pin.className='quota-pin';pin.hidden=true;pin.setAttribute('aria-hidden','true');
+   const line=root.document.createElement('span');
+   pin.appendChild(line);
+   get('quota-'+kind+'-heading').appendChild(pin);
+   return pin;
+  });
+  let groups=[],active=null;
+  function refresh(){
+   if(!groups.length&&!active)return;
+   let match=null,room=0;
+   const edge=head.getBoundingClientRect().bottom;
+   for(const group of groups){
+    if(group.start.getBoundingClientRect().top>edge+0.5)break;
+    const bottom=group.cell.getBoundingClientRect().bottom;
+    if(bottom>edge+0.5){match=group;room=bottom-edge;break;}
+   }
+   if(active!==match){
+    active?.row.classList.remove('quota-pinned-source');
+    active=match;
+    active?.row.classList.add('quota-pinned-source');
+    head.classList.toggle('has-quota-pin',!!active);
+    pins.forEach((pin,i)=>{
+     pin.hidden=!active;
+     setQuotaSummary(pin.firstElementChild,i===1&&active?active.count:'',active?.labels[i]??'');
+     pin.title=active?.tips[i]??'';
+    });
+   }
+   // Let the group's bottom edge push the pair back under the header.
+   const space=active&&room<48?room+'px':'';
+   if(head.style.getPropertyValue('--quota-room')!==space)head.style.setProperty('--quota-room',space);
+  }
+  view.addEventListener('scroll',refresh,{passive:true});
+  const observer=new root.ResizeObserver(refresh);
+  observer.observe(head);observer.observe(table);
+  return (rows,records,continuation,reference,format,t)=>{
+   groups=[];
+   rows.forEach((row,i)=>{
+    const r=records[i],ref=reference&&r.referenceAnchor===reference.anchorId?reference:null;
+    const continued=i===0&&continuation&&continuation.anchorId===r.weeklyComparison?.anchorId;
+    const group=continued?continuation:r.weeklyComparison;
+    const data=ref||group;
+    if(!(data?.count>1)||!Number.isFinite(data.actual))return;
+    const cell=row.querySelector('.quota-merged');
+    if(!cell)return;
+    const count=ref?'':t('共 {n} 轮').replace('{n}',data.count)+' ';
+    const known=ref||group.direction==='initial'||group.direction==='updated';
+    const estimated=ref?(Number.isFinite(ref.estimate)?'*'+format(ref.estimate):'—'):comparisonEstimate(group,format,t).estimated;
+    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t('合计');
+    const labels=[t(known?'已知合计':'合计')+' '+estimated,label+' '+format(data.actual)];
+    const start=cell.querySelector('.quota-total')||cell;
+    const tips=start===cell?[labels[0],count+labels[1]]:[row.querySelector('.quota-sum-owner')?.title||labels[0],cell.title];
+    groups.push({row,cell,start,count,labels,tips});
+   });
+   refresh();
+  };
+ }
  class QuotaView{
-  constructor(get,i18n){this.get=get;this.i18n=i18n;this.historyKey='';this.rowCache=new Map();this.pageOffset=0;}
+  constructor(get,i18n){this.get=get;this.i18n=i18n;this.historyKey='';this.rowCache=new Map();this.pageOffset=0;bindQuotaHelp(get);this.pinTotals=bindPinnedTotals(get);}
   render(q,online=true,now=Date.now(),showHistory=true){
    const get=this.get,t=this.i18n.translate,set=(key,value)=>{get(key).textContent=value;},n=v=>Number(v.toFixed(2)).toLocaleString(this.i18n.locale()),percent=v=>Number.isFinite(v)?n(v)+'%':'—';
    const date=v=>v?new Date(v).toLocaleString(this.i18n.locale(),{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
@@ -24,20 +205,95 @@
     get('quota-mini-'+key+'-value').dataset.stale=String(!!(stale||expired||!online));
     get('quota-mini-'+key+'-value').title=(stale||expired||!online?t('快照较旧')+' · ':'')+t('更新于')+' '+date(w?.updatedAt);
    }
-   const current=q?.currentRound??q?.rounds?.[0],previous=q?.roundPage?q.priorRound:current?(q.rounds.find(row=>row.id!==current.id&&row.status!=='running')??null):q?.previousRound,key=hideFive?'weekly':'fiveHour';
-   set('quota-current-label',t(hideFive?'本轮周额度消耗':'本轮5h消耗'));set('quota-current-value',usage(current?.[key]));
-   get('quota-current-value').title=current?(current.title||date(current.startAt))+(current.overlap?' · '+t('含并行使用'):'')+' · '+explain(current[key]):t('起止快照不完整');
-   set('quota-previous-label',t(hideFive?'上一轮周额度消耗':'上一轮5h消耗'));set('quota-previous-value',usage(previous?.[key]));
-   get('quota-previous-value').title=previous?(previous.title||date(previous.startAt))+(previous.overlap?' · '+t('含并行使用'):'')+' · '+explain(previous[key]):t('尚无上一轮记录');
-   const source=[five,week].filter(w=>w?.available).some(w=>w.source==='official')?'官方额度查询':'本机日志快照';
+   const estimateText=(share,folded=false)=>{
+    if(Number.isFinite(share?.percent))return '*'+share.percent.toLocaleString(this.i18n.locale(),{minimumFractionDigits:2,maximumFractionDigits:2})+'%';
+    if(share?.pending)return folded?'0%':t('待结算');
+    return '—';
+   };
+   const estimateTitle=share=>{
+    let title=(share?.partial?t('仅含已观测时段')+' · ':'')+t('按本机记录分摊周额度变动。未缓存输入、缓存、输出权重为 1、0.05、5；GPT-6.2 Astra 乘 4，其余模型按基准估算。')+(share?.pending?' · '+t('待结算'):'');
+    if(share?.workers)title+=' · '+t('含工作子任务')+' ('+share.workers+')';
+    return title;
+   };
+   const current=q?.currentRound??q?.rounds?.[0];
+   const previous=q?.roundPage?q.priorRound:current?(q.rounds?.find(row=>row.id!==current.id&&row.status!=='running')??null):q?.previousRound;
+   set('quota-current-label',t(hideFive?'本轮预估周耗':'本轮5h消耗'));
+   set('quota-previous-label',t(hideFive?'上一轮预估周耗':'上一轮5h消耗'));
+   for(const [key,row] of [['current',current],['previous',previous]]){
+    const value=get('quota-'+key+'-value');
+    value.textContent=hideFive?estimateText(row?.weeklyEstimate,true):usage(row?.fiveHour);
+    if(!row){value.title=t(key==='previous'?'尚无上一轮记录':'起止快照不完整');continue;}
+    const description=hideFive?estimateTitle(row.weeklyEstimate):explain(row.fiveHour);
+    value.title=(row.title||date(row.startAt))+(row.overlap?' · '+t('含并行使用'):'')+' · '+description;
+   }
+   const source=q?.accountEnabled===false?'账户查询已关闭，保留日志及历史快照':[five,week].filter(w=>w?.available).some(w=>w.source==='official')?'官方额度查询':'本机日志快照';
    set('quota-status',t(!online?'监控离线':q?.refreshing?'正在刷新额度':q?.collecting?'额度采集中':source));get('quota-refresh').disabled=!!q?.refreshing;get('quota-refresh').hidden=q?.refreshAvailable===false;
+   get('quota-refresh').title=t(q?.accountEnabled===false?'仅刷新已启用的会话用量查询':'刷新已启用的官方查询，不调用模型');
    const notices=[];if(q?.refreshError&&q.refreshError!=='disabled')notices.push(t('官方额度刷新暂不可用，当前保留日志或上次查询快照。'));
+   if(q?.historyPending)notices.push(t('正在补齐历史轮次')+' ('+q.historyPending+')');
+   if(q?.official?.revised)notices.push(t('官方累计曾下修或时间回退，受影响的区间暂不结算。'));
    if(q?.journalError)notices.push(t('额度记录缓存读写异常，重启后可能缺少部分记录。'));
    if(q?.readErrors||q?.limited)notices.push(t('部分日志未能完整采集，相关轮次的消耗可能未知。'));
    set('quota-notice',notices.join('\n'));get('quota-notice').hidden=!notices.length;
+   const enabled=!!q?.official?.enabled,locale=this.i18n.locale();
+   const officialPercent=v=>v>0&&v<0.01?'<0.01%':v.toLocaleString(locale,{minimumFractionDigits:2,maximumFractionDigits:2})+'%';
+   const reference=enabled?q.official.reference:null;
+   const noteForReference=reference?referenceNote(reference,t,date):'';
+   const o=q?.official,windowTotals=enabled?o.table:null,totals=q?.turnTotals;
+   const info=officialSummary(o,t,officialPercent,date);
+   const rolling=enabled?o.rolling:null;
+   const directions=rolling?((rolling.initial?t('首笔 1 组')+' · ':'')+
+    t('正向 {f} 组 · 反向 {r} 组').replace('{f}',rolling.forward).replace('{r}',rolling.reverse)):'';
+   const timing=[];
+   if(windowTotals)timing.push(t('官方窗口:')+' '+date(windowTotals.fromAt)+' – '+date(windowTotals.toAt));
+   const clocks=[];
+   if(o?.asOf)clocks.push(t('统计截至')+' '+date(o.asOf));
+   if(o?.fetchedAt)clocks.push(t(o.stale?'刷新失败时间':'本次查询')+' '+date(o.fetchedAt));
+   if(clocks.length)timing.push(clocks.join(' · '));
+   if(o?.stale)timing.push(t('刷新失败，显示本地缓存'));
+   // Keep failures and missing data visible even without a usable window.
+   const showStatus=!enabled || !!o?.sessionReading || !['partial','available'].includes(o?.stale?o.cachedStatus:o?.status) || o?.provisional;
+   set('quota-official',showStatus||!timing.length?info:timing.join('\n'));
+   const total=(id,covered,value,estimated=false)=>{
+    if(!totals?.count){setQuotaSummary(get(id),'','');return;}
+    const count=t('{k}/{n}轮').replace('{k}',covered).replace('{n}',totals.count);
+    const amount=Number.isFinite(value)?(estimated?'*':'')+officialPercent(value):'—';
+    setQuotaSummary(get(id),count,t('合计{value}').replace('{value}',amount));
+   };
+   set('quota-turn-count',totals?t('共 {n} 轮').replace('{n}',totals.count):'');
+   total('quota-estimate-sum',totals?.known,totals?.estimate,true);
+   total('quota-actual-sum',totals?.settled,totals?.actual);
+   get('quota-task-heading').title=totals?[t('本会话共记录 {n} 轮').replace('{n}',totals.count),
+    windowTotals?t('窗口内共 {n} 轮').replace('{n}',windowTotals.count):''].filter(Boolean).join(' · '):'';
+   get('quota-estimate-heading').title=totals?estimateCoverage(totals.known,totals.count,totals.incomplete,t):'';
+   get('quota-actual-heading').title=[info,directions].filter(Boolean).join('\n');
+   const sample=o?.comparison;
+   get('quota-official').title=!enabled?t('在设置中开启官方会话用量查询'):[info,sample?
+    t('完整对照区间')+' '+sample.count+' · '+t('预估合计')+' *'+officialPercent(sample.estimate)+' · '+
+    t('实际合计')+' '+officialPercent(sample.actual):''].filter(Boolean).join('\n');
+   const ranges=enabled?q.official?.intervals??[]:[];
+   const rangeKey=JSON.stringify([ranges,this.i18n.language]);
+   if(rangeKey!==this.rangeKey){
+    const details=get('quota-intervals'),list=get('quota-interval-list');
+    details.hidden=!ranges.length;
+    if(!ranges.length)details.open=false;
+    const span=r=>date(r.fromAt)+' – '+date(r.toAt);
+    set('quota-interval-label',ranges.length?t('时段明细')+' ('+ranges.length+') · '+span(ranges[0])+' · '+officialPercent(ranges[0].percent):'');
+    list.replaceChildren(...ranges.map(r=>{
+     const item=root.document.createElement('div'),time=root.document.createElement('span'),value=root.document.createElement('strong');
+     item.dataset.cutoff=String(r.toAt);item.tabIndex=-1;
+     time.textContent=span(r);
+     value.textContent=officialPercent(r.percent);
+     value.title=r.percent.toLocaleString(locale,{maximumSignificantDigits:12})+'%';
+     item.appendChild(time);item.appendChild(value);return item;
+    }));
+    this.rangeKey=rangeKey;
+   }
    const records=showHistory?(q?.rounds??[]):[];
    const offset=q?.roundPage?.offset??0;
-   const historyKey=JSON.stringify([records,hideFive,this.i18n.language,offset]);
+   const stale=!!q?.official?.stale;
+   const continuation=enabled&&records.length?q?.roundPage?.continuation:null;
+   const historyKey=JSON.stringify([records,hideFive,enabled,this.i18n.language,offset,stale,reference,continuation]);
    if(historyKey===this.historyKey)return;
    this.historyKey=historyKey;
    const view=get('quota-table-scroll'), next=new Map();
@@ -53,18 +309,115 @@
     }
    }
    this.pageOffset=offset;
-   const rows=records.map(row=>{
-    const signature=JSON.stringify([row,hideFive,this.i18n.language]);
+   const rows=records.map((row,i)=>{
+    const span=enabled?visibleSpan(records,i):1;
+    const ref=reference && row.referenceAnchor===reference.anchorId?reference:null;
+    const signature=JSON.stringify([row,hideFive,enabled,this.i18n.language,span,stale,ref]);
     const cached=this.rowCache.get(row.id);
     if(cached?.signature===signature){next.set(row.id,cached);return cached.element;}
     const tr=root.document.createElement('tr'),title=root.document.createElement('td'),label=root.document.createElement('span'),time=root.document.createElement('small');
     label.textContent=row.title||t('任务');label.className='quota-task-title';title.title=row.title||'';time.textContent=date(row.startAt);title.appendChild(label);title.appendChild(time);tr.appendChild(title);
     for(const [kind,hidden] of [['fiveHour',hideFive],['weekly',false]]){const td=root.document.createElement('td');td.hidden=hidden;td.textContent=usage(row[kind]);td.title=explain(row[kind]);tr.appendChild(td);}
     const estimate=root.document.createElement('td'),share=row.weeklyEstimate;
-    estimate.textContent=Number.isFinite(share?.percent)?'*'+share.percent.toLocaleString(this.i18n.locale(),{minimumFractionDigits:2,maximumFractionDigits:2})+'%':share?.pending?t('待结算'):'—';
-
-    estimate.title=(share?.partial?t('仅含已观测时段')+' · ':'')+t('按本机记录分摊周额度变动。未缓存输入、缓存、输出权重为 1、0.05、5；GPT-6.2 Astra 乘 4，其余模型按基准估算。')+(share?.pending?' · '+t('待结算'):'');
+    estimate.textContent=estimateText(share);
+    estimate.title=estimateTitle(share);
+    if(Number.isFinite(share?.percent)&&(share.partial||share.pending)){
+     const badge=root.document.createElement('small');
+     badge.className='quota-partial';
+     badge.textContent=t('部分');
+     badge.title=t(share.partial?'仅含已观测时段':'部分预估尚未结算');
+     estimate.appendChild(badge);
+    }
     tr.appendChild(estimate);
+    if(span){
+     const actual=root.document.createElement('td'),reading=enabled?row.weeklyActual:null;
+     const group=enabled?row.weeklyComparison:null;
+     if(group?.anchorId && (group.count!==1 || group.direction)){
+      actual.rowSpan=span;
+      actual.className='quota-merged';
+      if(row.id===group.anchorId){
+       estimate.className='quota-sum-owner';
+       const total=group.estimate;
+       const {valid,estimated}=comparisonEstimate(group,officialPercent,t);
+       const count=group.count===1?t('单轮'):t('共 {n} 轮').replace('{n}',group.count);
+       const range=count+' · '+date(group.fromAt)+' – '+date(group.toAt);
+       const exact=n=>n.toLocaleString(locale,{maximumSignificantDigits:12})+'%';
+       actual.textContent=count;
+       const initial=group.direction==='initial', updated=group.direction==='updated';
+       if(group.count!==1){
+        if((initial || updated) && valid)addKnownTotal(estimate,estimated,t);
+        else addTotal(estimate,estimated,t);
+       }
+       addTotal(actual,officialPercent(group.actual),t,group.count===1?null:'合计');
+       estimate.title=range+'\n'+t(initial || updated?'已知合计':'预估合计')+' '+(valid?'*'+exact(total.percent):total?.pending?t('待结算'):t('数据不完整'))+'\n'+estimate.title;
+       actual.title=range+'\n'+t('实际合计')+' '+exact(group.actual);
+       if(updated){
+        const badge=root.document.createElement('small');
+        badge.textContent=t('合并推算');
+        actual.appendChild(badge);
+        const coverage=estimateCoverage(total.known,group.count,total.incomplete,t);
+        estimate.title=coverage+'\n'+estimate.title;
+        actual.title+='\n'+t('本批统计截至')+' '+date(group.lastAt)+'\n'+
+         t('按更新后的累计读数推算，单轮归属可能变化')+'\n'+coverage;
+       }else if(group.direction){
+        const reverse=group.direction==='reverse';
+        const label=t(initial?'首笔累计推算':reverse?'反向推算':'正向推算');
+        const badge=root.document.createElement('small');
+        badge.textContent=label;
+        actual.appendChild(badge);
+        actual.title=label+' · '+rollingLabel(group,t)+'\n'+range;
+        if(initial){
+         const coverage=estimateCoverage(total.known,group.count,total.incomplete,t);
+         estimate.title=coverage+'\n'+estimate.title;
+         actual.title+='\n'+t('本批统计截至')+' '+date(group.firstAt)+'  '+exact(group.actual)+
+          '\n'+t('采用首笔部分累计，可能仍有用量未入账')+'\n'+coverage;
+        }else{
+         const rule=t(reverse?'仅移出历史用量，前值减后值':'仅有新增用量，后值减前值');
+         actual.title+='\n'+date(group.firstAt)+'  '+exact(group.before)+' → '+date(group.lastAt)+'  '+exact(group.after)+
+          '\n'+rule+' · '+exact(group.actual);
+        }
+       }
+      }else{
+       actual.textContent=t('见合计');
+       actual.title=t('合计见该区间最后一轮');
+      }
+     }else if(ref){
+      actual.rowSpan=span;
+      actual.className='quota-merged quota-reference';
+      const label=t(ref.kind==='partial'?'部分累计':'历史累计');
+      actual.title=label+' '+ref.actual.toLocaleString(locale,{maximumSignificantDigits:12})+'%\n'+noteForReference;
+      if(row.id===ref.anchorId){
+       actual.textContent=label;
+       const count=root.document.createElement('small');
+       count.className='quota-ref-label';
+       count.textContent=t('共 {n} 轮').replace('{n}',ref.count);
+       actual.appendChild(count);
+       addTotal(actual,officialPercent(ref.actual),t,null);
+       estimate.className='quota-sum-owner';
+       if(Number.isFinite(ref.estimate)){
+        addKnownTotal(estimate,'*'+officialPercent(ref.estimate),t);
+        estimate.title+='\n'+t('已知合计')+' *'+ref.estimate.toLocaleString(locale,{maximumSignificantDigits:12})+'%\n'+noteForReference;
+       }
+      }else actual.textContent=t('见累计');
+     }else{
+      const valid=reading?.status==='available'&&Number.isFinite(reading.percent)&&reading.percent>=0;
+      const interval=reading?.reason==='interval';
+      if(interval){
+       const link=root.document.createElement('button');
+       link.type='button';link.className='quota-range';link.textContent=t('见时段');
+       link.onclick=()=>{
+        const panel=get('quota-intervals');
+        panel.open=true;
+        const entry=Array.from(get('quota-interval-list').children).find(n=>n.dataset.cutoff===String(reading.toAt));
+        if(entry){entry.focus({preventScroll:true});entry.scrollIntoView({block:'nearest'});}
+       };
+       actual.appendChild(link);
+      }else actual.textContent=valid?officialPercent(reading.percent):reading?.status==='pending'?t('待结算'):'—';
+      actual.title=valid?t(actualReason.available)+' · '+reading.percent.toLocaleString(locale,{maximumSignificantDigits:12})+'%':t(enabled?actualReason[reading?.reason]??actualReason.incomplete:actualReason.disabled);
+     }
+     if(stale)actual.title=t('本地缓存')+' · '+actual.title;
+     tr.appendChild(actual);
+    }
     for(const key of ['input','output','cached']){
      const td=root.document.createElement('td'),value=row.tokens?.[key];
      td.className='quota-token';
@@ -77,6 +430,7 @@
    this.rowCache=next;
    if(anchor)view.scrollTop+=next.get(anchor).element.getBoundingClientRect().top-anchorTop;
    get('quota-history-empty').hidden=rows.length>0;
+   this.pinTotals?.(rows,records,continuation,reference,officialPercent,t);
   }
   countdown(ms){let seconds=Math.max(0,Math.ceil(ms/1000));const days=Math.floor(seconds/86400);seconds%=86400;const hours=Math.floor(seconds/3600);seconds%=3600;const minutes=Math.floor(seconds/60);seconds%=60;const en=this.i18n.language==='en';return [days?days+(en?'d':' 天'):null,hours||days?hours+(en?'h':' 小时'):null,minutes||hours||days?minutes+(en?'m':' 分'):null,seconds+(en?'s':' 秒')].filter(Boolean).join(' ');}
  }

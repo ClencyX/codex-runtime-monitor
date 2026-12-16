@@ -118,7 +118,7 @@ export function readProxyJson(socketPath,endpoint){return new Promise((resolve,r
 });}
 
 export class NetworkMonitor{
- constructor(){this.counters=new CodexTrafficCounters();this.child=null;this.retry=null;this.pollTimer=null;this.watchdog=null;this.stopped=false;this.os=null;this.lastMessage=0;this.pipe=null;this.nextDiscovery=0;}
+ constructor(counters=new CodexTrafficCounters()){this.counters=counters;this.child=null;this.retry=null;this.pollTimer=null;this.watchdog=null;this.stopped=false;this.os=null;this.lastMessage=0;this.pipe=null;this.nextDiscovery=0;}
  start(){
   if(this.stopped||this.child)return;
   if(process.platform!=='win32'||process.env.CODEX_MONITOR_NETWORK_DISABLED==='1'){this.counters.status='disabled';return;}
@@ -147,17 +147,32 @@ export class NetworkMonitor{
     if(!this.pipe&&Date.now()>=this.nextDiscovery){
      this.nextDiscovery=Date.now()+5000;
      const names=fs.readdirSync('\\\\.\\pipe\\').filter(name=>/^(?:verge-mihomo|mihomo)(?:-|$)/i.test(name)).slice(0,4);
-     for(const name of names){const candidate='\\\\.\\pipe\\'+name;try{const version=await readProxyJson(candidate,'/version');if(version.meta===true){this.pipe=candidate;break;}}catch{}}
+     for(const name of names){const candidate='\\\\.\\pipe\\'+name;try{const version=await readProxyJson(candidate,'/version');if(this.stopped||finished)return;if(version.meta===true){this.pipe=candidate;break;}}catch{}}
     }
     if(!this.pipe){this.counters.fail('未连接本机 Mihomo 统计接口，无法统计 Codex 流量');return;}
     const data=await readProxyJson(this.pipe,'/connections');
     if(this.stopped||finished)return;
     if(!this.os||Date.now()-this.lastMessage>1500){this.counters.fail('Codex 连接信息已过期');return;}
     this.counters.accept(this.os,data);
-   }catch{this.pipe=null;this.counters.fail('Codex 代理统计暂不可用，正在重试');}
+   }catch{if(!this.stopped&&!finished){this.pipe=null;this.counters.fail('Codex 代理统计暂不可用，正在重试');}}
    finally{if(!this.stopped&&!finished)this.pollTimer=setTimeout(poll,sampleMs);}
   };
   poll();
+ }
+ // A stopped sampler is never reused. Its asynchronous child callbacks
+ // keep their old instance, while cumulative bytes survive a pause.
+ setEnabled(enabled){
+  this.stop();
+  const c=this.counters;
+  c.connections.clear();c.sampledAt=null;c.startedAt=Date.now();c.history=[];
+  c.status=enabled?'starting':'disabled';c.error=null;c.unmatchedConnections=0;c.udpAvailable=null;
+  for(const row of c.processes.values()){
+   row.history=[];row.status=c.status;row.running=false;row.connectionCount=0;row.unmatchedConnections=0;
+  }
+  if(!enabled)return this;
+  const next=new NetworkMonitor(c);
+  next.start();
+  return next;
  }
  snapshot(){return this.counters.snapshot();}
  stop(){this.stopped=true;clearTimeout(this.retry);clearTimeout(this.pollTimer);clearInterval(this.watchdog);this.child?.kill();this.child=null;}

@@ -296,7 +296,7 @@ function renderNetwork(n){
  if(!online){status='监控离线，流量数据未更新';state='error';}
  else if(!n||n.status==='starting'){status='正在识别 Codex 连接';state='starting';}
  else if(n.scope!=='codex-proxy'){status='请重启监控以加载 Codex 进程采样';state='error';}
- else if(n.status==='disabled'){status='Codex 进程采样暂不可用';state='error';}
+ else if(n.status==='disabled'){status=current?.settings?.traffic===false?'流量采集已关闭':'Codex 进程采样暂不可用';state='disabled';}
  else if(n.status==='unmapped'){status='Codex 连接未匹配到代理统计';state='error';}
  else if(process?.status==='unmapped'){status='所选 Codex 进程的连接未匹配，速率未知';state='error';}
  else if(unavailable){status=n.error||'Codex 流量采样已中断，正在重试';state='error';}
@@ -328,10 +328,16 @@ function duration(ms){if(ms===null||!Number.isFinite(ms))return '—';const s=Ma
 function short(ms){return CodexMonitorActivity.formatDuration(ms);}
 function text(id,value){const node=$(id);node.dataset.i18nSource=String(value??'');node.textContent=t(value);}
 function safeOption(title,id,internal=false){const option=document.createElement('option');option.value=id;option.textContent=internal?`${t('内部审查')} · ${title} (${id.slice(0,8)})`:t(title);return option;}
-function stateUrl(id=selected){const params=new URLSearchParams();params.set('quotaLimit',String(isPanelCollapsed('quota-panel')?2:id===quotaScope?quotaLimit:quotaBatch));if(id===quotaScope&&quotaOffset)params.set('quotaOffset',String(quotaOffset));if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
+function stateUrl(id=selected){const params=new URLSearchParams();params.set('quotaLimit',String(isPanelCollapsed('quota-panel')?2:id===quotaScope?quotaLimit:quotaBatch));if(id===quotaScope&&quotaOffset)params.set('quotaOffset',String(quotaOffset));if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-subtasks').checked)params.set('includeSubtasks','1');if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
 $('quota-refresh').addEventListener('click',async()=>{const button=$('quota-refresh');button.disabled=true;try{const response=await fetch('/api/quota/refresh',{method:'POST',headers:{'X-Monitor-Action':'refresh-quota'}});if(!response.ok&&response.status!==429)throw Error();await poll();}catch{text('quota-status','额度刷新失败，请稍后重试');}finally{button.disabled=false;}});
-try{$('show-internal').checked=localStorage.getItem('codex-monitor-show-internal')==='true';}catch{}
-$('show-internal').addEventListener('change',()=>{try{localStorage.setItem('codex-monitor-show-internal',String($('show-internal').checked));}catch{}generation++;stateController?.abort();lastOptions='';poll();});
+for(const id of ['show-subtasks','show-internal']){
+ const toggle=$(id),key='codex-monitor-'+id;
+ try{toggle.checked=localStorage.getItem(key)==='true';}catch{}
+ toggle.addEventListener('change',()=>{
+  try{localStorage.setItem(key,String(toggle.checked));}catch{}
+  generation++;stateController?.abort();lastOptions='';poll();
+ });
+}
 try{$('threshold').value=localStorage.getItem('codex-monitor-threshold')||'60';}catch{}
 $('threshold').addEventListener('change',()=>{try{localStorage.setItem('codex-monitor-threshold',$('threshold').value);}catch{}render();});
 $('sessions').addEventListener('change',()=>{selected=$('sessions').value;$('follow').checked=false;current=null;lastEvents='';generation++;stateController?.abort();poll();});
@@ -355,9 +361,15 @@ async function stopMonitor(){
  window.close();
 }
 $('stop').addEventListener('click',stopMonitor);
-function showOffline(message){$('offline').hidden=false;text('offline',message);$('health-dot').classList.add('bad');}
+window.addEventListener('monitor-settings-saved',()=>{generation++;stateController?.abort();poll();});
+function showOffline(message){globalThis.CodexMonitorSettings?.update(null,false);$('offline').hidden=false;text('offline',message);$('health-dot').classList.add('bad');}
 function checkStateFreshness(){
  if(online&&lastStateReceivedAt!==null&&performance.now()-lastStateReceivedAt>stateStaleMs){online=false;showOffline('监控数据已超时，正在重新连接。下方是最后一次读取的记录。');text('health','监控数据已过期');}
+}
+function sessionCount(total,shown){
+ if(!total)return '';
+ if(!shown)return '已隐藏 '+total+' 个';
+ return '已显示 '+shown+(shown<total?' / '+total:'')+' 个';
 }
 async function poll(){if(stopped||busy)return;busy=true;const requestGeneration=generation,controller=new AbortController();stateController=controller;
  const timeout=setTimeout(()=>controller.abort(),stateRequestTimeoutMs);try{
@@ -366,10 +378,11 @@ async function poll(){if(stopped||busy)return;busy=true;const requestGeneration=
  if(requestGeneration!==generation)return;
  const optionsKey=JSON.stringify(data.sessions.map(x=>[x.id,x.title]));
  if(optionsKey!==lastOptions){$('sessions').replaceChildren(...data.sessions.map(x=>safeOption(x.title,x.id,x.isGuardianReview)));lastOptions=optionsKey;}
- text('internal-count',data.internalSessionCount?($('show-internal').checked?'内部审查已显示':`已隐藏 ${data.internalSessionCount} 个`):'');
+ text('subtask-count',sessionCount(data.subtaskSessionCount,data.sessions.filter(x=>x.isWorkAgent&&!x.isGuardianReview).length));
+ text('internal-count',sessionCount(data.internalSessionCount,data.sessions.filter(x=>x.isGuardianReview).length));
  const latest=data.latestSessionId;
  if($('follow').checked&&latest&&latest!==selected){selected=latest;const picked=await fetch(stateUrl(selected),{cache:'no-store',signal:controller.signal});if(!picked.ok)throw Error();data=await picked.json();if(requestGeneration!==generation)return;}
- current=data;offset=data.serverNow-Date.now();selected=data.state?.id||selected;$('sessions').value=selected;
+ current=data;globalThis.CodexMonitorSettings?.update(data.settings,true);offset=data.serverNow-Date.now();selected=data.state?.id||'';$('sessions').value=selected;
  lastStateReceivedAt=performance.now();online=true;$('offline').hidden=true;$('health-dot').classList.remove('bad');render();
  }catch{if(requestGeneration===generation){online=false;showOffline('连接不到本机监控服务或读取超时。下方是最后一次读取的记录，不能代表 Codex 的最新状态。');text('health','监控连接中断');}}finally{clearTimeout(timeout);if(stateController===controller)stateController=null;busy=false;}}
 function render(){
@@ -380,7 +393,7 @@ function render(){
  if(current?.quota?.roundPage && quotaScroll.clientHeight && quotaScroll.scrollHeight===quotaScroll.clientHeight)checkQuotaPage();
 
  renderNetwork(current?.network);
- if(!current){updatePanelSummaries(null);return;}const s=current.state;if(!s){text('last-action',current.discoveryError||'尚未发现会话');text('status','等待会话');updatePanelSummaries(null);return;}
+ if(!current){updatePanelSummaries(null);return;}const s=current.state;if(!s){text('session-id','');text('last-action',current.discoveryError||'尚未发现会话');text('status','等待会话');updatePanelSummaries(null);return;}
  const now=Date.now()+offset,active=s.status==='running',end=s.endedAt||now;
  text('status',online?taskStatusText(s.status,s.terminationReason):'监控离线');$('status').className=`badge ${online?s.status:'unknown'}`;
  text('elapsed-label',active?'本轮已用时':s.status==='terminated'?'本轮终止前用时':s.status==='unknown'?'本轮耗时未知':'本轮总用时');text('elapsed',s.status==='terminated'&&!s.endedAt?'—':s.startedAt?duration(end-s.startedAt):'--:--');

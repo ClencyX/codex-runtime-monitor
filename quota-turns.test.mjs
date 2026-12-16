@@ -138,12 +138,278 @@ test('oversized tool output does not erase quota in the emitting or a concurrent
   }finally{m.stop();fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('partial and pending values are visible in both languages in history and the folded panel',()=>{
-  const el=()=>({textContent:'',dataset:{},style:{setProperty(){}},children:[],appendChild(n){this.children.push(n);},replaceChildren(...args){this.children=args;}});
+function quotaView(){
+  const el=(tagName='')=>({tagName,textContent:'',dataset:{},style:{setProperty(){}},children:[],appendChild(n){this.children.push(n);},replaceChildren(...args){this.children=args.filter(n=>typeof n!=='string');this.textContent=args.map(n=>typeof n==='string'?n:n.textContent).join('');}});
   const nodes=new Map(),get=id=>{if(!nodes.has(id))nodes.set(id,el());return nodes.get(id);};
   const ctx=vm.createContext({document:{createElement:el,documentElement:{},querySelectorAll:()=>[],getElementById:()=>null,addEventListener(){}},addEventListener(){}});
   for(const file of ['i18n.js','quota-ui.js'])vm.runInContext(fs.readFileSync(new URL(file,import.meta.url),'utf8'),ctx);
-  const ui=new ctx.CodexMonitorQuotaView(get,ctx.CodexMonitorI18n),f=setup();f.event(0,'task_started');
+  return {ui:new ctx.CodexMonitorQuotaView(get,ctx.CodexMonitorI18n),get,ctx};
+}
+
+test('partial reference appears once in the actual column and updates without changing the row',()=>{
+ const {ui,get,ctx}=quotaView();
+ const ref={anchorId:'two',kind:'partial',lookbackMinutes:10125,delayMinutes:45,fromAt:start-10125*60000,toAt:start-45*60000,
+  count:2,known:1,incomplete:1,excluded:1,estimate:0.765,actual:1.234};
+ const rows=['two','one'].map(id=>({id,referenceAnchor:'two',weeklyEstimate:{percent:0.765},startAt:start-50}));
+ const q={rounds:rows,official:{enabled:true,status:'partial',percent:1.234,reference:ref}};
+ const cells=()=>get('quota-history').children[0].children;
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);q.rounds=rows;ref.actual=1.234;ui.render(q);
+  assert.equal(cells()[4].rowSpan,2);
+  assert.equal(cells()[4].textContent,lang==='en'?'Partial total':'部分累计');
+  assert.equal(cells()[4].children[1].textContent,'1.23%');
+  assert.match(cells()[3].children[1].textContent,/\*0\.77%/);
+  assert.doesNotMatch(get('quota-official').textContent,/168|1\/2/);
+  assert.match(cells()[4].title,/168.*45.*45.*1\/2/);
+  if(lang==='en')assert.doesNotMatch(cells()[4].title,/[㐀-鿿]/);
+  ref.actual=0.123;ui.render(q);assert.equal(cells()[4].children[1].textContent,'0.12%');
+  q.rounds=rows.slice(1);ui.render(q);assert.equal(cells()[4].children.length,0);
+ }
+});
+
+test('official session totals stay separate from per-turn usage and estimates in both languages',()=>{
+  const {ui,get,ctx}=quotaView();
+  const row={id:'a',startAt:start,weeklyEstimate:{percent:0.7},tokens:{input:1200,output:20,cached:1000}};
+  const q={rounds:[row]},cell=()=>get('quota-history').children[0].children[4];
+  const summary=()=>get('quota-official').textContent;
+  for(const language of ['en','zh-CN']){
+    const en=language==='en';
+    ctx.CodexMonitorI18n.setLanguage(language);
+    q.official={enabled:true,status:'available',percent:125.006,asOf:start};
+    row.weeklyActual={status:'unknown',reason:'ambiguous',percent:null};
+    ui.render(q);
+    assert.doesNotMatch(summary(),/125\.01%/);
+    assert.match(get('quota-actual-heading').title,/125\.01%/);
+    assert.match(summary(),en?/As of/:/统计截至/);
+    assert.equal(cell().textContent,'—');
+    assert.match(cell().title,en?/multiple turns/:/多轮/);
+    q.official={...q.official,status:'partial',grouped:true};
+    ui.render(q);
+    assert.match(get('quota-actual-heading').title,en?/Partial data.*subagents/:/数据不完整.*主从/);
+    assert.doesNotMatch(summary(),/Partial data|数据不完整/);
+    row.weeklyActual={status:'pending',reason:'pending',percent:null};
+    ui.render(q);assert.equal(cell().textContent,en?'Pending':'待结算');
+    q.official.status='available';
+    for(const [percent,label] of [[0,'0.00%'],[0.00091,'<0.01%'],[0.81672,'0.82%'],[null,'—']]){
+      row.weeklyActual={status:'available',reason:'available',percent};
+      ui.render(q);
+      assert.equal(cell().textContent,label);
+      assert.notEqual(cell().className,'quota-token');
+      const cells=get('quota-history').children[0].children;
+      assert.equal(cells[3].textContent,'*0.70%');
+      assert.equal(cells[5].textContent,'1,200');
+    }
+    for(const status of ['loading','error','unavailable']){
+      q.official={enabled:true,status};ui.render(q);
+      assert.doesNotMatch(summary(),/%/);
+      if(en)assert.doesNotMatch(summary(),/[\u3400-\u9fff]/);
+    }
+    row.weeklyActual={status:'available',percent:0.5};
+    q.official={enabled:false,status:'disabled'};ui.render(q);
+    assert.match(summary(),en?/disabled/:/未启用/);
+    assert.equal(cell().textContent,'—');
+    assert.match(get('quota-official').title,en?/Settings/:/设置/);
+  }
+});
+
+test('sticky header uses full session coverage and sums independently of the official window',()=>{
+ const {get,ctx,ui}=quotaView();
+ const table={fromAt:start-600000,toAt:start-10000,count:63,known:61,incomplete:2,estimate:11.211262596883474,settled:60,actual:10.689310011214953};
+ const turnTotals={count:73,known:69,incomplete:2,settled:60,estimate:13.21126259688347,actual:table.actual};
+ const q={rounds:[],turnTotals,official:{enabled:true,grouped:true,table,percent:10.689310011214953,status:'partial',
+  fetchedAt:start+100,asOf:start,rolling:{initial:1,forward:1,reverse:0}}};
+ const txt=id=>get(id).textContent;
+ for(const lang of ['zh-CN','en']){
+  const en=lang==='en';ctx.CodexMonitorI18n.setLanguage(lang);
+  ui.render(q);
+  assert.equal(txt('quota-turn-count'),en?'73 turns':'共 73 轮');
+  assert.match(get('quota-task-heading').title,/73.*63/);
+  assert.equal(txt('quota-estimate-sum'),en?'69/73 total *13.21%':'69/73轮合计*13.21%');
+  assert.equal(txt('quota-actual-sum'),en?'60/73 total 10.69%':'60/73轮合计10.69%');
+  assert.equal(get('quota-turn-count').children.length,0);
+  for(const [id,expected] of [['quota-estimate-sum','*13.21%'],['quota-actual-sum','10.69%']]){
+   const [amount]=get(id).children;
+   assert.equal(amount.tagName,'strong');
+   assert.equal(amount.textContent,(en?'total ':'合计')+expected);
+   ui.render(q);
+   assert.equal(get(id).children[0],amount);
+  }
+  assert.equal(txt('quota-official').split('\n').length,2);
+  assert.match(txt('quota-official'),en?/^Official window: /:/^官方窗口: /);
+  assert.doesNotMatch(txt('quota-official'),/168|仅供|合计|partial data|Forward|主从|已有预估/i);
+  assert.match(get('quota-estimate-heading').title,en?/Partial estimates: 2/:/2 轮为部分预估/);
+  assert.match(get('quota-actual-heading').title,en?/Forward 1.*Reverse 0/:/正向 1 组.*反向 0 组/);
+  if(en)assert.doesNotMatch(get('quota-actual-heading').title+txt('quota-official'),/[\u3400-\u9fff]/);
+  ui.render({...q,turnTotals:{...turnTotals,settled:1,actual:0,known:0,estimate:null}});
+  assert.match(txt('quota-actual-sum'),/1\/73.*0\.00%/);assert.match(txt('quota-estimate-sum'),/0\/73.*—/);
+  ui.render({rounds:[],turnTotals:{count:2,known:1,incomplete:0,estimate:0.45,settled:0,actual:null},official:{enabled:false}});
+  assert.equal(txt('quota-turn-count'),en?'2 turns':'共 2 轮');
+  assert.match(txt('quota-estimate-sum'),/1\/2.*\*0\.45%/);
+  assert.match(txt('quota-actual-sum'),/0\/2.*—/);
+  assert.doesNotMatch(get('quota-task-heading').title,/73|63/);
+  ui.render({rounds:[],turnTotals:{count:0,known:0,settled:0}});
+  assert.equal(txt('quota-turn-count'),en?'0 turns':'共 0 轮');
+  assert.equal(txt('quota-estimate-sum')+txt('quota-actual-sum'),'');
+  ui.render({rounds:[],official:{enabled:true,status:'unavailable'}});
+  for(const id of ['quota-turn-count','quota-estimate-sum','quota-actual-sum'])assert.equal(txt(id),'');
+ }
+});
+
+test('cached partial groups display the original cutoff and failure time, then clear the notice on recovery',()=>{
+ const {get,ctx,ui}=quotaView();
+ const group={anchorId:'x',count:2,fromAt:start-2000,toAt:start,actual:.625,direction:'updated',lastAt:start,estimate:{percent:.6,known:2}};
+ const q={rounds:[{id:'x',startAt:start-1000,weeklyComparison:group},{id:'y',startAt:start-2000,weeklyComparison:{anchorId:'x'}}]};
+ const cell=()=>get('quota-history').children[0].children[4];
+ for(const lang of ['zh-CN','en']){
+  const en=lang==='en';ctx.CodexMonitorI18n.setLanguage(lang);
+  q.official={enabled:true,status:'error',stale:true,cachedStatus:'partial',percent:1.5,asOf:start,fetchedAt:start+60000};
+  ui.render(q);
+  const header=get('quota-official').textContent;
+  assert.match(header,en?/As of.*Refresh failed at[\s\S]*Showing cached usage/:/统计截至.*刷新失败时间[\s\S]*显示本地缓存/);
+  assert.match(get('quota-actual-heading').title,/1\.50%/);
+  assert.match(cell().title,en?/Cached usage/:/本地缓存/);
+  assert.equal(cell().rowSpan,2);assert.match(cell().children[0].textContent,/0\.63%/);
+  q.official.stale=false;q.official.status='partial';ui.render(q);
+  assert.doesNotMatch(get('quota-official').textContent+cell().title,/cached|缓存|失败/i);
+  assert.equal(cell().rowSpan,2);
+ }
+});
+
+test('first partial shows a single cutoff and known estimate in both languages and updates in place',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:2,direction:'initial',lookbackMinutes:10125,delayMinutes:45,
+  fromAt:start-10125*60000,toAt:start-45*60000,firstAt:start,actual:1.938385,estimate:{percent:3.5697,known:2,incomplete:1}};
+ const q={official:{enabled:true,status:'partial',percent:4.52,rolling:{...group,initial:1,forward:1,reverse:0}},
+  rounds:[{id:'last',startAt:start-3600000,weeklyComparison:group,weeklyEstimate:{percent:0.12}},
+          {id:'first',startAt:start-7200000,weeklyComparison:{anchorId:'last',direction:'initial'}}]};
+ const cells=()=>get('quota-history').children[0].children;
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);ui.render(q);
+  const [, , ,estimate,actual]=cells(),en=lang==='en';
+  assert.equal(actual.rowSpan,2);assert.match(actual.children[0].textContent,/1\.94%/);
+  assert.equal(actual.children[1].textContent,en?'Initial total':'首笔累计推算');
+  assert.equal(estimate.children[0].textContent,en?'Known sum':'已知合计');
+  assert.equal(estimate.children[1].textContent,'*3.57%');
+  assert.match(actual.title,/1\.938385%/);assert.match(actual.title,en?/still be pending/:/未入账/);
+  assert.match(estimate.title,en?/Partial estimates: 1/:/1 轮为部分预估/);
+  assert.match(get('quota-actual-heading').title,en?/Initial 1.*Forward 1/:/首笔 1 组.*正向 1 组/);
+  assert.doesNotMatch(actual.title,/undefined|NaN|→/);
+ }
+ group.estimate={percent:null,known:0,incomplete:0};ui.render(q);
+ assert.doesNotMatch(cells()[3].children[0].textContent,/\*0\.00%/);
+ assert.match(cells()[4].title,/0\/2/);
+});
+
+test('rolling amounts carry a localized direction and show the two source readings',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:2,fromAt:start-9000,toAt:start,actual:0.54,estimate:{percent:0.52},
+  lookbackMinutes:10125,delayMinutes:45,firstAt:start-1000,lastAt:start,before:37.69,after:37.15,direction:'reverse'};
+ const row={id:'last',startAt:start-200,weeklyComparison:group,weeklyEstimate:{percent:0.12}};
+ const q={official:{enabled:true,status:'partial',percent:37.15,rolling:{lookbackMinutes:10125,delayMinutes:45,forward:0,reverse:1}},
+  rounds:[row,{id:'first',startAt:start-4000,weeklyComparison:{anchorId:'last',direction:'reverse'}}]};
+ const cells=()=>get('quota-history').children[0].children;
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);ui.render(q);
+  const actual=cells()[4];
+  assert.equal(actual.rowSpan,2);
+  assert.match(actual.children[0].textContent,/0\.54%/);
+  assert.match(actual.title,/37\.69%.*37\.15%/);
+  assert.equal(actual.children[1].textContent,lang==='en'?'Reverse':'反向推算');
+  const policy=lang==='en'?/168h 45m.*posting delay 45m/:/168 小时 45 分钟.*入账延迟 45 分钟/;
+  assert.doesNotMatch(get('quota-official').textContent,policy);
+  assert.match(actual.title,policy);
+  assert.doesNotMatch(get('quota-official').textContent,/NaN|undefined/);
+  assert.match(cells()[3].children[0].textContent,/0\.52%/);
+ }
+ q.rounds=[row];Object.assign(group,{count:1,direction:'forward',before:37.15,after:37.69});
+ ui.render(q);assert.equal(cells()[4].children[1].textContent,'Forward');
+ assert.equal(cells()[4].children[0].textContent,'0.54%');
+ assert.equal(cells()[3].children.length,0);
+});
+
+test('merged weekly totals stay aligned with the last turn across pages, cache reuse and language changes',()=>{
+  const {ui,get,ctx}=quotaView();
+  const total={anchorId:'last',count:3,fromAt:start-9000,toAt:start,actual:0.8535,estimate:{percent:0.876,pending:false}};
+  const last={id:'last',startAt:start-500,weeklyComparison:total,weeklyEstimate:{percent:0.3},tokens:{input:1000}};
+  const middle={id:'middle',startAt:start-2000,weeklyComparison:{anchorId:'last'},weeklyEstimate:{percent:0.5},tokens:{input:1234}};
+  const first={...middle,id:'first',startAt:start-4000};
+  const q={official:{enabled:true,status:'available',percent:12.5,asOf:start}};
+  const show=(...rounds)=>{q.rounds=rounds;ui.render(q);return get('quota-history').children;};
+  for(const lang of ['zh-CN','en']){
+    ctx.CodexMonitorI18n.setLanguage(lang);
+    const en=lang==='en';
+    let rows=show(last);
+    assert.equal(rows[0].children[4].rowSpan,1);
+    rows=show(last,middle,first);
+    const [estimate,actual]=rows[0].children.slice(3,5);
+    assert.equal(estimate.textContent,'*0.30%');
+    assert.equal(estimate.children[0].textContent,en?'Total *0.88%':'合计 *0.88%');
+    assert.equal(actual.rowSpan,3);
+    assert.equal(actual.textContent,en?'3 turns':'共 3 轮');
+    assert.equal(actual.children[0].textContent,en?'Total 0.85%':'合计 0.85%');
+    assert.match(actual.title,/0\.8535%/);
+    assert.equal(rows[1].children.length,8);
+    assert.equal(rows[1].children[3].textContent,'*0.50%');
+    assert.equal(rows[1].children[4].textContent,'1,234');
+    rows=show(middle,first);
+    assert.equal(rows[0].children[4].rowSpan,2);
+    assert.equal(rows[0].children[4].textContent,en?'See total':'见合计');
+    assert.equal(rows[0].children[3].children.length,0);
+    assert.equal(rows[1].children.length,8);
+    assert.equal(show(last,middle)[0].children[4].rowSpan,2);
+    total.estimate={pending:true,percent:null};
+    assert.match(show(last)[0].children[3].children[0].textContent,en?/Pending$/:/待结算$/);
+    total.estimate={pending:false,percent:null};
+    assert.match(show(last)[0].children[3].children[0].textContent,/—$/);
+    total.estimate={pending:false,percent:0.876};
+    q.official.enabled=false;
+    rows=show(last,middle);
+    assert.equal(rows[0].children[3].children.length,0);
+    assert.equal(rows[1].children.length,9);
+    q.official.enabled=true;
+  }
+});
+
+test('folded weekly summaries follow the two latest turn estimates even on an older page',()=>{
+  const {ui,get,ctx}=quotaView();
+  const currentRound={id:'now',title:'A',status:'running',weekly:{percent:1},weeklyEstimate:{percent:0.073,partial:true,workers:2}};
+  const priorRound={id:'previous',title:'B',weekly:{percent:0},weeklyEstimate:{percent:0.28},weeklyComparison:{estimate:{percent:7.87}}};
+  const q={windows:{fiveHour:{available:false}},currentRound,priorRound,roundPage:{offset:20,limit:40},
+    rounds:[{id:'older',weeklyEstimate:{percent:3}}]};
+  for(const lang of ['zh-CN','en']){
+    const en=lang==='en';
+    ctx.CodexMonitorI18n.setLanguage(lang);
+    ui.render(q,true,start,false);
+    assert.equal(get('quota-current-label').textContent,en?'This turn · weekly est.':'本轮预估周耗');
+    assert.equal(get('quota-previous-label').textContent,en?'Last turn · weekly est.':'上一轮预估周耗');
+    assert.equal(get('quota-current-value').textContent,'*0.07%');
+    assert.equal(get('quota-previous-value').textContent,'*0.28%');
+    assert.match(get('quota-current-value').title,en?/Observed interval only.*worker usage/:/仅含已观测时段.*含工作子任务/);
+    assert.equal(get('quota-history').children.length,0);
+    ui.render({...q,currentRound:{...currentRound,weeklyEstimate:{pending:true}},priorRound:{...priorRound,weeklyEstimate:null}},true,start,false);
+    assert.equal(get('quota-current-value').textContent,'0%');
+    assert.match(get('quota-current-value').title,en?/Pending/:/待结算/);
+    assert.equal(get('quota-previous-value').textContent,'—');
+    const pending={...priorRound,weeklyEstimate:{percent:null,pending:true}};
+    ui.render({...q,currentRound:{...currentRound,weeklyEstimate:{percent:0.267,pending:true}},priorRound:pending},true,start,false);
+    assert.equal(get('quota-current-value').textContent,'*0.27%');
+    assert.equal(get('quota-previous-value').textContent,'0%');
+    ui.render({windows:q.windows,rounds:[currentRound,pending]});
+    assert.equal(get('quota-history').children[1].children[3].textContent,en?'Pending':'待结算');
+    ui.render({...q,currentRound:{...currentRound,weeklyEstimate:{percent:0}},priorRound:null},false,start,false);
+    assert.equal(get('quota-current-value').textContent,'*0.00%');
+    assert.equal(get('quota-previous-value').textContent,'—');
+    ui.render({windows:q.windows,rounds:[currentRound,priorRound]});
+    for(const [i,key] of ['current','previous'].entries()){
+      const value=get('quota-'+key+'-value'),cell=get('quota-history').children[i].children[3];
+      assert.equal(value.textContent,cell.textContent);
+      assert.ok(value.title.endsWith(cell.title));
+    }
+  }
+});
+
+test('partial and pending values are visible in both languages in history and the folded panel',()=>{
+  const {ui,get,ctx}=quotaView(),f=setup();f.event(0,'task_started');
   for(const lang of ['en','zh-CN']){
     ctx.CodexMonitorI18n.setLanguage(lang);ui.render(f.ledger.snapshot(start,'a'));
     assert.equal(get('quota-current-value').textContent,lang==='en'?'Sampling…':'待采样');
@@ -183,6 +449,8 @@ test('quota pages keep the current and previous summaries independent of the loa
  const page=(offset,limit)=>f.ledger.snapshot(start+211,'a',{offset,limit});
  const first=page(0,20),older=page(80,40);
  assert.equal(first.rounds.length,20);assert.equal(first.roundPage.total,105);
+ assert.equal(first.turnTotals.count,105);
+ assert.deepEqual(older.turnTotals,first.turnTotals);
  assert.equal(older.rounds.length,25);assert.equal(older.rounds.at(-1).turnId,'t0');
  assert.equal(older.currentRound.turnId,'t104');assert.equal(older.priorRound.turnId,'t103');
  assert.equal(page(500,20).roundPage.offset,104);

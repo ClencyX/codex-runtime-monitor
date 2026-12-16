@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="248" viewBox="0 0 960 248" role="img" aria-labelledby="title desc">
+  <title id="title">从统计截止时间推算对照窗口</title>
+  <desc id="desc">12 月 16 日 14:30 查询，官方统计截至 13:00。按 45 分钟入账延迟，窗口从 12 月 9 日 12:15 到 12 月 16 日 12:15。</desc>
+  <rect width="960" height="248" rx="18" fill="#14212d"/>
+  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif" fill="#f4f9ff">
+    <text x="32" y="40" font-size="23" font-weight="650">从统计截止时间推算对照窗口</text>
+    <text x="928" y="39" text-anchor="end" font-size="15" fill="#b4c5d5">演示数据 · 时间轴未按比例绘制</text>
+    <g font-size="17" font-weight="600" text-anchor="middle">
+      <text x="248" y="93" fill="#69e1c5">对照窗口  ·  7 天</text>
+      <text x="545" y="93" fill="#fdc572">暂留 45 分钟</text>
+      <text x="778" y="93" fill="#93bdf8">本次相差 90 分钟</text>
+    </g>
+    <path d="M61 119H434" stroke="#69e1c5" stroke-width="9"/>
+    <path d="M434 119H656" stroke="#fdc572" stroke-width="4" stroke-dasharray="9 6"/>
+    <path d="M656 119H900" stroke="#93bdf8" stroke-width="4"/>
+    <circle cx="61" cy="119" r="8" fill="#14212d" stroke="#69e1c5" stroke-width="4"/>
+    <g text-anchor="start" transform="translate(44,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">12 月 9 日</text>
+      <text y="190" font-size="25" font-weight="650">12:15</text>
+      <text y="220" font-size="17" fill="#69e1c5">窗口起点</text>
+    </g>
+    <circle cx="434" cy="119" r="8" fill="#14212d" stroke="#69e1c5" stroke-width="4"/>
+    <g text-anchor="middle" transform="translate(434,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">12 月 16 日</text>
+      <text y="190" font-size="25" font-weight="650">12:15</text>
+      <text y="220" font-size="17" fill="#69e1c5">推算终点</text>
+    </g>
+    <circle cx="656" cy="119" r="8" fill="#14212d" stroke="#fdc572" stroke-width="4"/>
+    <g text-anchor="middle" transform="translate(656,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">12 月 16 日</text>
+      <text y="190" font-size="25" font-weight="650">13:00</text>
+      <text y="220" font-size="17" fill="#fdc572">统计截至</text>
+    </g>
+    <circle cx="900" cy="119" r="8" fill="#14212d" stroke="#93bdf8" stroke-width="4"/>
+    <g text-anchor="end" transform="translate(916,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">12 月 16 日</text>
+      <text y="190" font-size="25" font-weight="650">14:30</text>
+      <text y="220" font-size="17" fill="#93bdf8">本次查询</text>
+    </g>
+  </g>
+</svg>

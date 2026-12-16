@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="248" viewBox="0 0 960 248" role="img" aria-labelledby="title desc">
+  <title id="title">How the monitor aligns a partial reading</title>
+  <desc id="desc">The 14:30 query returned a 13:00 cutoff. Allowing 45 minutes for posting gives a seven-day window from 9 Dec at 12:15 to 16 Dec at 12:15.</desc>
+  <rect width="960" height="248" rx="18" fill="#14212d"/>
+  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif" fill="#f4f9ff">
+    <text x="32" y="40" font-size="23" font-weight="650">How the monitor aligns a partial reading</text>
+    <text x="928" y="39" text-anchor="end" font-size="15" fill="#b4c5d5">Example · Not to scale</text>
+    <g font-size="17" font-weight="600" text-anchor="middle">
+      <text x="248" y="93" fill="#69e1c5">Comparison window · 7 days</text>
+      <text x="545" y="93" fill="#fdc572">45 min assumed</text>
+      <text x="778" y="93" fill="#93bdf8">90 min in this example</text>
+    </g>
+    <path d="M61 119H434" stroke="#69e1c5" stroke-width="9"/>
+    <path d="M434 119H656" stroke="#fdc572" stroke-width="4" stroke-dasharray="9 6"/>
+    <path d="M656 119H900" stroke="#93bdf8" stroke-width="4"/>
+    <circle cx="61" cy="119" r="8" fill="#14212d" stroke="#69e1c5" stroke-width="4"/>
+    <g text-anchor="start" transform="translate(44,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">09 Dec</text>
+      <text y="190" font-size="25" font-weight="650">12:15</text>
+      <text y="220" font-size="17" fill="#69e1c5">Start</text>
+    </g>
+    <circle cx="434" cy="119" r="8" fill="#14212d" stroke="#69e1c5" stroke-width="4"/>
+    <g text-anchor="middle" transform="translate(434,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">16 Dec</text>
+      <text y="190" font-size="25" font-weight="650">12:15</text>
+      <text y="220" font-size="17" fill="#69e1c5">Inferred end</text>
+    </g>
+    <circle cx="656" cy="119" r="8" fill="#14212d" stroke="#fdc572" stroke-width="4"/>
+    <g text-anchor="middle" transform="translate(656,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">16 Dec</text>
+      <text y="190" font-size="25" font-weight="650">13:00</text>
+      <text y="220" font-size="17" fill="#fdc572">Official cutoff</text>
+    </g>
+    <circle cx="900" cy="119" r="8" fill="#14212d" stroke="#93bdf8" stroke-width="4"/>
+    <g text-anchor="end" transform="translate(916,0)">
+      <text y="159" font-size="17" fill="#c9d6e2">16 Dec</text>
+      <text y="190" font-size="25" font-weight="650">14:30</text>
+      <text y="220" font-size="17" fill="#93bdf8">Query time</text>
+    </g>
+  </g>
+</svg>

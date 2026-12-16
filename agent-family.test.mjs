@@ -41,11 +41,13 @@ test('parallel roots, repeated agent names, nesting, missing parents and a later
    +row('response_item',{type:'function_call_output',call_id:callId},at+1);
  };
  const context=(turn_id,model,effort,ms)=>row('turn_context',{turn_id,model,effort},ms);
- const meta=(id,parent,at)=>row('session_meta',{id,source:parent?{subagent:{thread_spawn:{parent_thread_id:parent,agent_path:'/root/timestamp'}}}:'cli'},at);
+ const meta=(id,parent,at)=>row('session_meta',{id,forked_from_id:id===x?parent:undefined,source:parent?{subagent:{thread_spawn:{parent_thread_id:parent,agent_path:'/root/timestamp'}}}:'cli'},at);
  const save=(id,data)=>fs.writeFileSync(path.join(folder,'rollout-test-'+id+'.jsonl'),data);
  save(a,meta(a,null,-1000)+event('task_started','a1',0)+context('a1','parent-model','high',1)+link('a1',x,303)+link('a1',y,304)+event('task_complete','a1',110000)+event('task_started','a2',120000));
  save(b,meta(b,null,-1000)+event('task_started','b1',1)+link('b1',y,303));
- save(x,meta(x,a,159)+event('task_started','x1',373)+context('x1','child-model','xhigh',375)+link('x1',z,500)+event('task_complete','x1',101805));
+ const copy=meta(a,null,160)+event('task_started','old-parent-turn',161,{root_turn_id:'old-parent-turn',started_at:base/1000-100})
+  +context('old-parent-turn','copied-parent-model','high',162)+event('task_complete','old-parent-turn',163);
+ save(x,meta(x,a,159)+copy+event('task_started','x1',373,{root_turn_id:'a1',started_at:base/1000})+context('x1','child-model','xhigh',375)+link('x1',z,500)+event('task_complete','x1',101805));
  save(y,meta(y,b,159)+event('task_started','y1',373));
  save(z,meta(z,x,450)+event('task_started','z1',510));
  save(orphan,meta(orphan,missing,0)+event('task_started','o1',130000));
@@ -56,7 +58,7 @@ test('parallel roots, repeated agent names, nesting, missing parents and a later
  try{
   const [chunk]=await Promise.race([once(proc.stdout,'data'),exited.then(()=>{throw Error('startup failed');})]);
   const origin=new URL(JSON.parse(chunk.toString()).url).origin;
-  const get=async id=>(await fetch(origin+'/api/state?historySince=1&session='+id)).json();
+  const get=async (id,flags='')=>(await fetch(origin+'/api/state?historySince=1&session='+id+flags)).json();
   let data;for(let i=0;i<40;i++){data=await get(a);if(data.latestSessionId===a)break;await new Promise(resolve=>setTimeout(resolve,100));}
   assert.equal(data.latestSessionId,a);assert.deepEqual(data.state.children,[]);
   const first=data.turns.find(turn=>turn.turnId==='a1');
@@ -74,8 +76,25 @@ test('parallel roots, repeated agent names, nesting, missing parents and a later
   assert.equal(nested.model,'');assert.equal(nested.isWorkAgent,true);
   assert.equal(tree.roots[0].children.find(node=>node.event.callId==='dispatch-'+y).children.length,0);
   assert.equal((await get(b)).state.children[0].id,y);
-  assert.equal((await get(orphan)).state.id,orphan);
-  assert.equal((await get(x)).state.taskTitle,'子任务 timestamp');
-  assert.ok(!data.sessions.some(entry=>entry.id===guardian));
+  const subtasks='&includeSubtasks=1',reviews='&includeInternal=1';
+  assert.equal(data.subtaskSessionCount,4);assert.equal(data.internalSessionCount,1);
+  assert.deepEqual(new Set(data.sessions.map(s=>s.id)),new Set([a,b]));
+  assert.deepEqual(new Set((await get(b,reviews)).sessions.map(s=>s.id)),new Set([a,b,guardian]));
+  const enabled=await get(x,subtasks);
+  assert.equal(enabled.state.taskTitle,'子任务 timestamp');
+  assert.equal(enabled.state.id,x);assert.equal(enabled.state.model,'child-model');
+  assert.deepEqual(enabled.turns.map(t=>t.turnId),['x1']);
+  assert.equal(enabled.latestSessionId,a);
+  assert.deepEqual(new Set(enabled.sessions.map(s=>s.id)),new Set([a,b,x,y,z,orphan]));
+  assert.equal((await get(orphan,subtasks)).state.id,orphan);
+  assert.equal((await get(orphan)).state.id,a);
+  assert.equal((await get(z,subtasks+reviews)).sessions.length,7);
+  assert.equal((await get(z)).state.id,a,'hiding a nested task walks back to its root');
+  assert.equal((await get(y,subtasks)).state.id,y);
+  const hidden=await get(y,reviews);
+  assert.equal(hidden.state.id,b,'return to the actual owner, even if a different chat is newer');
+  assert.equal(hidden.state.children[0].id,y,'the main activity tree is independent of the session selector');
+  assert.ok(!hidden.sessions.some(s=>s.id===y));
+  assert.equal((await get(guardian,reviews)).state.id,guardian);
  }finally{proc.kill();await exited;fs.rmSync(home,{recursive:true,force:true});}
 });

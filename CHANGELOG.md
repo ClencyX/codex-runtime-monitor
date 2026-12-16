@@ -1,5 +1,109 @@
 # Changelog / 更新记录
 
+## v0.1.12 — 2026-12-16
+
+### What's new
+
+**This is a major update. For the first time, Codex Runtime Monitor can measure the exact share of a weekly allowance used by a turn or group of turns when official readings isolate that work.**
+
+Around the [release of GPT‑6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/), OpenAI began bringing Chat and Work together. [ChatGPT and Codex now share an allowance](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits) as the change rolls out to eligible accounts. If you run several Codex sessions while using ChatGPT, a one-point drop in the account balance tells you little about any one task. **v0.1.12 can read a separate cumulative percentage for each main session.**
+
+#### What does the official reading measure?
+
+In the ChatGPT desktop app, go to **Codex → Settings → Usage & billing → Analytics → Top chats**. On supported accounts, the monitor uses the same data as [Top chats for personal accounts](https://github.com/openai/codex/pull/45768). Each reading expresses **usage posted to that session as a percentage of the current full weekly limit**. One real response returned `0.816722138317757%`. The table shows `0.82%` and uses the unrounded number for calculations.
+
+Session queries are **off by default**. Open **⚙ Settings → Data collection → Session usage** and select **Enable checks**. Once enabled, the monitor uses your local Codex sign-in to call `POST https://chatgpt.com/backend-api/wham/usage/thread_usage/query_v2`. It matches each `thread_id` to the included plan’s `weekly_limit_percent` and reads the batch cutoff from `data_as_of`. The request body contains only the main session ID, creation time and known descendant IDs. The monitor queries each session with its subagents and counts the returned total once. This [client endpoint](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/task_usage.rs) may change.
+
+**Interval usage in percentage points = later session percentage − earlier session percentage.** The readings must be complete and comparable for the same account, plan, session and weekly cycle. Local records must cover the interval, with no late or expired usage from other periods affecting the difference. If the interval covers exactly one complete turn, the difference belongs to that turn. If it spans several turns, only the group total is known.
+
+#### Why use a rolling window and a 45-minute delay?
+
+Some sessions return partial totals. We saw totals fall while a session was idle, and other totals rise after the last task finished. The monitor uses a provisional rolling window to line these readings up with local activity.
+
+![Example timeline. The 14:30 query returned a 13:00 cutoff. The inferred seven-day window ends at 12:15.](docs/images/weekly-window-v0.1.12-en.svg)
+
+- **Checked** is when the monitor fetched the reading. **As of** is the cutoff OpenAI reported for that batch. In the example the two times are 90 minutes apart. The monitor checks about every five minutes while running and may receive the same batch repeatedly.
+- **Posting delay** allows for usage that has yet to appear. For a cutoff `T`, the monitor currently ends the comparison at `T − 45 min` and looks back seven days. It starts at `T − 168 h 45 min` or the session’s creation, whichever is later. The full window spans **168 hours**.
+- **Why 45 minutes?** We replayed seven batches across 11 local sessions. In two sessions with falling totals, extending the lookback beyond seven days by 38–47 minutes reproduced the order in which earlier activity left the window. We also compared 53 readings and 37 comparable pairs with local estimates. Several delays fit parts of the data. We chose 45 minutes to keep a seven-day span. **This is a local assumption. Actual posting delays vary.**
+
+For a rolling total, `change = new usage posted + late postings − expired usage`. **Forward** uses later minus earlier when only new work enters. **Reverse** uses earlier minus later when only older work leaves. **Initial total** can cover the first partial reading if local turns cover its window. A **Combined estimate** may replace earlier groups when late postings are hard to separate from new work. If both ends change, the monitor avoids assigning the net movement to a single turn.
+
+#### Changes in this version
+
+1. **Compare Weekly est. ≈ and Weekly actual side by side.** Both totals appear on the last turn of a group. They stay below the header as you scroll until the group leaves view. When a cutoff falls inside a task, open **Time intervals** to see the measurable portion.
+2. **See coverage in the two-line header.** Both denominators include all locally retained turns in the session, including running and terminated turns. Each column counts its own results and adds shared totals once. The question mark explains the window and readings. On weekly-only plans, the collapsed panel shows estimates for the current and previous turns.
+
+   ![Demo data. Five turns have estimates and four have results in Weekly actual.](docs/images/turn-records-v0.1.12-en.png)
+
+   *Compare the same two turns. The estimates at 11:20 and 11:50 add up to `*0.88%`. The forward calculation gives `2.1035% − 1.2500% = 0.8535%`, displayed as `0.85%`. The header totals cover different sets of turns, 5/5 and 4/5.*
+
+3. **Review verified readings offline.** The monitor keeps the original cutoff, shows when the refresh failed and resumes updates on reconnection. A one-second discrepancy in the creation time of the same session on the same account and plan no longer hides previous totals.
+4. **Track parallel work and subagent use.** Estimates include linked workers in the parent turn and skip inherited duplicates and automatic safety reviews. The monitor checks unusual changes by model or model mix and recovers earlier turns from large logs in chunks.
+5. **Inspect subtask sessions separately.** Under **Current session**, select **Show subtask sessions**. It defaults to off and is saved separately from the internal review filter. Calls and replies remain visible in the parent session even when subtasks are hidden from the list.
+
+   ![Demo session selector with subtasks enabled and internal reviews hidden.](docs/images/session-v0.1.12-en.png)
+
+6. **New Settings panel.** Open the gear in the upper-right corner. If session usage is off, **Open settings** above the turn history takes you straight to its switch.
+   - **Data collection** lists the requirements for account quota, session usage and network traffic. Each switch works independently and takes effect immediately.
+   - **Display and alerts** lets you choose a language and color mode, set the inactivity alert and rearrange panels. The monitor remembers your choices.
+
+   ![The Settings panel with all three data sources enabled and the display and alert controls below.](docs/images/settings-en.png)
+
+
+[Enable session queries and review what is shared](README.md#weekly-usage)
+
+---
+
+### 更新内容
+
+**这是一次重要更新。Codex 运行监控首次能在满足条件时，用官方会话读数准确统计一轮或连续多轮任务消耗的周额度。**
+
+[GPT‑6.3 Astra 发布](https://openai.com/index/introducing-gpt-6-3-astra/)前后，OpenAI 开始将 Chat 与 Work 合并，用户可以在同一对话里提问和执行任务。适用账户也开始逐步启用 [ChatGPT 与 Codex 共享额度](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)。当你同时在 ChatGPT 和几个 Codex 会话中工作时，账户总额度下降 1 个百分点，单看余额很难知道哪个任务用了多少。**v0.1.12 可以直接读取每个主会话各自的累计占比。**
+
+#### 官方读数是什么，怎样用它算周耗？
+
+在 ChatGPT 桌面端，打开 **Codex → 设置 → 使用情况和计费 → 分析 → 聊天用量排行**。对支持此功能的账户，监控使用与[个人版排行](https://github.com/openai/codex/pull/45768)相同的会话用量数据。这里的百分比表示**该会话已入账的用量占当前完整周限额的比例**。例如一次实测返回 `0.816722138317757%`，界面显示 `0.82%`。计算使用舍入前的读数。
+
+会话查询**默认关闭**。点击右上角的 **⚙ 设置 → 数据采集 → 官方会话用量查询**，确认查询范围并选择「启用查询」。启用后，监控用本机 Codex 登录态调用 `POST https://chatgpt.com/backend-api/wham/usage/thread_usage/query_v2`，按 `thread_id` 匹配返回结果，读取套餐内用量的 `weekly_limit_percent` 和整批数据的统计截止时间 `data_as_of`。请求正文仅包含主会话 ID、创建时间和已知后代会话 ID。主从会话按组查询，主会话累计只计一次。[桌面端使用的接口](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/task_usage.rs)可能变化。
+
+**区间实际周耗（百分点）＝ 后一次会话累计占比 − 前一次会话累计占比。** 同一账户、套餐、会话和周额度周期内，前后读数完整可比，本地记录覆盖整个区间，且没有其他时段的补录或移出影响差值时，才能据此准确归属。若两次读数之间恰好完成一轮任务，就能得到该轮用量。若完成了多轮，只能确定这些轮次的合计。
+
+#### 为什么有「官方窗口」和 45 分钟延迟？
+
+部分会话只返回部分累计。我们观察到，有些会话没有新任务，累计值却会下降，另一些会话在任务结束后仍有用量补入。因此，监控用一个暂定的滚动窗口，把官方读数与本地轮次对齐。
+
+![演示时间轴。查询时间 14:30，统计截至 13:00，推算窗口截至 12:15，向前覆盖 7 天。](docs/images/weekly-window-v0.1.12-zh.svg)
+
+- **「本次查询」**是监控取得数据的时间，**「统计截至」**是官方返回的批次时间。图中 14:30 查询到截至 13:00 的数据，相差 90 分钟。监控运行期间约每 5 分钟查询一次，同一批数据可能被多次读到。
+- **入账延迟**是监控为尚未入账的用量预留的时间。以官方统计截止时间 `T` 为基准，暂取 `T − 45 分钟` 为终点，再向前回看 7 天。起点为 `T − 168 小时 45 分钟`，最早从会话创建时算起。完整窗口宽度为 **168 小时**。
+- **参数依据**来自本机 11 个会话、7 批数据的回放。在两个观察到累计下降的会话中，向前回看 7 天再多退 38～47 分钟，能复现样本移出的先后顺序。另用 53 个累计读数、37 对可比读数与本地预估对照，多种延迟都能解释部分变化。监控暂选范围内的 45 分钟，同时前移窗口两端，保留 7 天跨度。**这是一项本地假设，实际入账延迟会变化。**
+
+滚动窗口内，`累计变化 = 新任务入账 + 历史补录 − 移出用量`。仅有新增时用后值减前值做**正向推算**，仅有移出时用前值减后值做**反向推算**。首笔部分累计能与本地完整轮次对应时，显示**首笔累计推算**。若新增和补录难以分开，监控可能将已有分段改为**合并推算**。两端同时有任务时，不把净变化强分给某一轮。
+
+#### 本版更新
+
+1. **并排查看预估周耗和实际周耗。** 多轮共用一组读数时，两项合计放在该组最后一轮。向下滚动时，合计会停留在表头下方，直到整组移出。读数落在任务中途时，可在「时段明细」查看能确定的区间用量。
+2. **双层表头显示覆盖轮数。** 分母是本机保留的当前会话全部轮次，包括进行中和已终止的任务。两列分别统计有数值的轮次，多轮合计只加一次。右下角的问号解释窗口和各项读数。仅有周额度时，折叠面板显示本轮和上一轮的预估周耗。
+
+   ![当前会话每轮记录，5 轮有预估、4 轮有实际周耗。演示数据。](docs/images/turn-records-v0.1.12-zh.png)
+
+   *读图时请比较同一组。图中 11:20 和 11:50 两轮的预估合计为 `*0.88%`，正向推算为 `2.1035% − 1.2500% = 0.8535%`，显示 `0.85%`。表头的 5/5 和 4/5 覆盖轮次不同。*
+
+3. **断网后可回看已核对的缓存。** 保留原统计截止时间，另标刷新失败时间。重连后继续更新。修复了同一账户、套餐和会话的创建时间相差 1 秒时，历史合计可能消失的问题。
+4. **完善并行任务和子智能体的用量统计。** 已关联的工作子任务计入所属主轮，跳过继承的重复记录和自动安全审查。监控按模型或模型组合核对异常增量，并从大日志中分块补齐历史轮次。
+5. **可单独查看子任务会话。** 在「正在查看的会话」勾选「显示子任务会话」即可。默认关闭，与内部审查会话的显示设置分别保存。隐藏子任务会话时，主会话仍会显示相应的调用与回复。
+
+   ![显示子任务会话，独立保留内部审查会话筛选。演示数据。](docs/images/session-v0.1.12-zh.png)
+
+6. **新增设置面板。** 点击右上角的齿轮即可打开。未启用会话用量查询时，也可在「当前会话每轮记录」中点击「前往设置」，直接定位到对应开关。
+   - **数据采集**列出官方账户额度查询、官方会话用量查询和网络流量采集的使用条件。三项可以独立开关，立即生效。
+   - **界面与提醒**集中管理语言、颜色模式、无活动提醒和模块顺序。下次打开时会保留你的选择。
+
+   ![设置面板中的数据采集、界面与提醒。演示中已开启三项采集。](docs/images/settings-zh.png)
+
+
+[查看启用方法和数据范围](README.zh-CN.md#weekly-usage)
+
 ## v0.1.10 — 2026-12-08
 
 ### What's new

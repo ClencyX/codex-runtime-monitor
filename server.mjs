@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {blankState,SessionTail,discoverSessions,visibleSessions,latestStartedSession} from './monitor-core.mjs';
+import {MonitorSettings,changeSettings} from './settings.mjs';
 import {NetworkMonitor} from './network.mjs';
 import {NetworkHistory} from './network-history.mjs';
 import {QuotaMonitor} from './quota.mjs';
@@ -35,7 +36,7 @@ function withAgents(turn,entries,seen,used){
   const child=entries.get(start.id);
   if(!child?.isWorkAgent||child.isGuardianReview||child.parentId!==turn.id||seen.has(child.id))continue;
   let reader=agentTails.get(child.id);
-  if(!reader){reader=new SessionTail(child.file,blankState(child.id),true);agentTails.set(child.id,reader);}
+  if(!reader){reader=new SessionTail(child.file,blankState(child.id),true,child.forked?child.createdAt:null);agentTails.set(child.id,reader);}
   if(!used.has(child.id))reader.poll();
   used.add(child.id);
   const childTurn=reader.getTurns(0).find(candidate=>candidate.turnId&&Number.isFinite(candidate.startedAt)&&candidate.startedAt>=child.createdAt);
@@ -51,9 +52,15 @@ function withAgents(turn,entries,seen,used){
  return result;
 }
 const sessionContexts=new Map();
-const network=new NetworkMonitor();
+const settings=new MonitorSettings(home);
+let network=new NetworkMonitor();
 const networkHistory=new NetworkHistory();
-const quota=new QuotaMonitor(home,{persist:true,live:process.env.CODEX_MONITOR_QUOTA_DISABLED!=='1'&&process.env.CODEX_MONITOR_NETWORK_DISABLED!=='1'});
+const quota=new QuotaMonitor(home,{persist:true,live:settings.values.account,usageEnabled:settings.values.session});
+function applySetting(key,enabled){
+ if(key==='account')quota.setAccountEnabled(enabled);
+ if(key==='session')quota.setUsageEnabled(enabled);
+ if(key==='traffic')network=network.setEnabled(enabled);
+}
 const historyTimer=setInterval(()=>networkHistory.capture(network.snapshot()),1000);
 function discover(){const found=discoverSessions(home);if(found.length){sessions=found;discoveryError=null;}else discoveryError='未找到可读取的 Codex 会话';lastDiscovery=Date.now();}
 function latestNormalSession(){
@@ -65,7 +72,7 @@ function select(id){
  const entry=sessions.find(x=>x.id===id);if(!entry)return false;
  if(selectedId&&tail)sessionContexts.set(selectedId,{state,tail,lastDbId,dbRevision});
  selectedId=id;const saved=sessionContexts.get(id);
- if(saved){({state,tail,lastDbId,dbRevision}=saved);}else{state=blankState(id);tail=new SessionTail(entry.file,state);lastDbId=0;dbRevision=null;}
+ if(saved){({state,tail,lastDbId,dbRevision}=saved);}else{state=blankState(id);tail=new SessionTail(entry.file,state,false,entry.forked?entry.createdAt:null);lastDbId=0;dbRevision=null;}
  state.title=entry.title;return true;
 }
 function database(){
@@ -96,6 +103,7 @@ const appJs=fs.readFileSync(path.join(root,'app.js'));
 const activityTreeJs=fs.readFileSync(path.join(root,'activity-tree.js'));
 const networkChartJs=fs.readFileSync(path.join(root,'network-chart.js'));
 const quotaUiJs=fs.readFileSync(path.join(root,'quota-ui.js'));
+const settingsJs=fs.readFileSync(path.join(root,'settings-ui.js'));
 const panelOrderJs=fs.readFileSync(path.join(root,'panel-order.js'));
 const updateUiJs=fs.readFileSync(path.join(root,'update-ui.js'));
 const themeJs=fs.readFileSync(path.join(root,'theme.js'));
@@ -111,6 +119,13 @@ const server=http.createServer((req,res)=>{
  let url;try{url=new URL(req.url,origin);}catch{json(res,400,{error:'请求地址不正确'});return;}
  if(req.method==='GET'&&url.pathname==='/api/health'){json(res,200,{app:'codex-local-monitor',version:1});return;}
  if(req.method==='GET'&&url.pathname==='/api/version'){json(res,200,{version:appVersion});return;}
+ if(req.method==='GET'&&url.pathname==='/api/settings'){json(res,200,settings.snapshot());return;}
+ if(req.method==='POST'&&url.pathname==='/api/settings'){
+  changeSettings(req,origin,settings,applySetting).then(status=>{
+   if(!res.destroyed)json(res,status,status===200?settings.snapshot():{ok:false});
+  }).catch(()=>{if(!res.destroyed)json(res,500,{ok:false});});
+  return;
+ }
  if(req.method==='POST'&&url.pathname==='/api/update/check'){
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='check-update'){json(res,403,{error:'请求来源不允许'});return;}
   updates.check().then(result=>{if(!res.destroyed)json(res,200,result);}).catch(()=>{if(!res.destroyed)json(res,200,{ok:false,error:'unavailable'});});return;
@@ -122,19 +137,33 @@ const server=http.createServer((req,res)=>{
  }
  if(req.method==='GET'&&url.pathname==='/api/state'){
   const includeInternal=url.searchParams.get('includeInternal')==='1';
+  const includeSubtasks=url.searchParams.get('includeSubtasks')==='1';
+  const entries=new Map(sessions.map(entry=>[entry.id,entry]));
   const requested=url.searchParams.get('session');
-  if(requested&&!sessions.some(s=>s.id===requested)){json(res,404,{error:'会话不存在'});return;}
-  const latestNormal=latestNormalSession(),choices=visibleSessions(sessions,includeInternal,latestNormal?.id,requested);
-  const desired=choices.find(s=>s.id===(requested||selectedId))||latestNormal||(includeInternal?choices[0]:null);
+  if(requested&&!entries.has(requested)){json(res,404,{error:'会话不存在'});return;}
+  let preferred=entries.get(requested||selectedId);
+  // When hiding a nested worker, return to its own root, even if another
+  // chat has started more recently. Invalid ancestry falls back to follow.
+  if(!includeSubtasks&&preferred?.isWorkAgent&&!preferred.isGuardianReview){
+   const seen=new Set();
+   while(preferred?.isWorkAgent&&!preferred.isGuardianReview&&!seen.has(preferred.id)){
+    seen.add(preferred.id);preferred=entries.get(preferred.parentId);
+   }
+   if(preferred?.isWorkAgent||preferred?.isGuardianReview)preferred=null;
+  }
+  const latestNormal=latestNormalSession();
+  const choices=visibleSessions(sessions,includeInternal,latestNormal?.id,preferred?.id,includeSubtasks);
+  const desired=choices.find(s=>s.id===preferred?.id)||latestNormal||((includeInternal||includeSubtasks)?choices[0]:null);
   if(desired){if(desired.id!==selectedId)select(desired.id);poll();}else{state=null;tail=null;selectedId=null;}
   const since=Number(url.searchParams.get('historySince'));
   const turns=tail?tail.getTurns(Number.isFinite(since)&&since>0?since:Date.now(),url.searchParams.get('initialTurn')):[];
-  const entries=new Map(sessions.map(entry=>[entry.id,entry])),used=new Set();
+  const used=new Set();
   const familyTurns=turns.map(turn=>withAgents(turn,entries,new Set([turn.id]),used));
   for(const id of agentTails.keys())if(!used.has(id))agentTails.delete(id);
   const currentTurn=familyTurns.at(-1)||state;
-  json(res,200,{turns:familyTurns,network:network.snapshot(),quota:quota.snapshot(selectedId,url.searchParams.has('quotaLimit')?{limit:Number(url.searchParams.get('quotaLimit')),offset:Number(url.searchParams.get('quotaOffset'))}:null),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
+  json(res,200,{turns:familyTurns,settings:settings.snapshot(),network:network.snapshot(),quota:quota.snapshot(selectedId,url.searchParams.has('quotaLimit')?{limit:Number(url.searchParams.get('quotaLimit')),offset:Number(url.searchParams.get('quotaOffset'))}:null),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
    latestSessionId:latestNormal?.id||null,internalSessionCount:sessions.filter(s=>s.isGuardianReview).length,
+   subtaskSessionCount:sessions.filter(s=>s.isWorkAgent&&!s.isGuardianReview).length,
    sessions:choices.map(({id,title,mtime,isGuardianReview,isWorkAgent,parentId,agentName})=>({
     id,title:isWorkAgent&&!isGuardianReview?'子任务 '+(agentName||id.slice(0,8))+' · '+(entries.get(parentId)?.title||'父会话')+' ('+(parentId||'?')+')':title,
     mtime,isGuardianReview,isWorkAgent,parentId})),state:currentTurn});return;
@@ -148,7 +177,7 @@ const server=http.createServer((req,res)=>{
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='shutdown'){json(res,403,{error:'请求来源不允许'});return;}
   json(res,200,{ok:true});setTimeout(shutdown,100);return;
  }
- const asset=req.method==='GET'?({'/':[page,'text/html; charset=utf-8'],'/app.js':[appJs,'text/javascript; charset=utf-8'],'/activity-tree.js':[activityTreeJs,'text/javascript; charset=utf-8'],'/network-chart.js':[networkChartJs,'text/javascript; charset=utf-8'],'/quota-ui.js':[quotaUiJs,'text/javascript; charset=utf-8'],'/panel-order.js':[panelOrderJs,'text/javascript; charset=utf-8'],'/theme.js':[themeJs,'text/javascript; charset=utf-8'],'/i18n.js':[i18nJs,'text/javascript; charset=utf-8'],'/style.css':[css,'text/css; charset=utf-8']})[url.pathname]:null;
+ const asset=req.method==='GET'?({'/':[page,'text/html; charset=utf-8'],'/settings-ui.js':[settingsJs,'text/javascript; charset=utf-8'],'/app.js':[appJs,'text/javascript; charset=utf-8'],'/activity-tree.js':[activityTreeJs,'text/javascript; charset=utf-8'],'/network-chart.js':[networkChartJs,'text/javascript; charset=utf-8'],'/quota-ui.js':[quotaUiJs,'text/javascript; charset=utf-8'],'/panel-order.js':[panelOrderJs,'text/javascript; charset=utf-8'],'/theme.js':[themeJs,'text/javascript; charset=utf-8'],'/i18n.js':[i18nJs,'text/javascript; charset=utf-8'],'/style.css':[css,'text/css; charset=utf-8']})[url.pathname]:null;
  if(asset){res.writeHead(200,{'Content-Type':asset[1],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(asset[0]);return;}
  res.writeHead(404);res.end();
 });
@@ -167,5 +196,5 @@ server.on('error',async error=>{
   console.error(`本机端口 ${port} 已被其他程序占用；可用 --port 指定其他端口。`);
  }else console.error(`监控启动失败：${error.code||error.message}`);process.exit(1);
 });
-server.listen(port,'127.0.0.1',()=>{network.start();networkHistory.capture(network.snapshot());const url=`http://127.0.0.1:${server.address().port}/`;console.log(JSON.stringify({app:'codex-local-monitor',url,pid:process.pid,readOnly:true}));if(args.includes('--open'))openWindow(url);});
+server.listen(port,'127.0.0.1',()=>{if(settings.values.traffic)network.start();else network=network.setEnabled(false);networkHistory.capture(network.snapshot());const url=`http://127.0.0.1:${server.address().port}/`;console.log(JSON.stringify({app:'codex-local-monitor',url,pid:process.pid,readOnly:true}));if(args.includes('--open'))openWindow(url);});
 process.on('SIGINT',shutdown);process.on('SIGTERM',shutdown);
