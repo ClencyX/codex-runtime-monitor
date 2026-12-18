@@ -81,6 +81,9 @@ test('parallel roots, repeated agent names, nesting, missing parents and a later
   assert.deepEqual(new Set(data.sessions.map(s=>s.id)),new Set([a,b]));
   assert.deepEqual(new Set((await get(b,reviews)).sessions.map(s=>s.id)),new Set([a,b,guardian]));
   const enabled=await get(x,subtasks);
+  assert.equal(enabled.sessions.find(s=>s.id===x).status,enabled.state.status);
+  assert.equal(enabled.sessions.find(s=>s.id===y).status,'running');
+  assert.equal((await get(b,reviews)).sessions.find(s=>s.id===guardian).status,'running');
   assert.equal(enabled.state.taskTitle,'子任务 timestamp');
   assert.equal(enabled.state.id,x);assert.equal(enabled.state.model,'child-model');
   assert.deepEqual(enabled.turns.map(t=>t.turnId),['x1']);

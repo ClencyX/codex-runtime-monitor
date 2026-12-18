@@ -179,7 +179,20 @@ test('incomplete and unsettled estimates never look like a full comparison',()=>
   assert.deepEqual(get({percent:0.4,partial:true}).estimate,{percent:null,pending:false});
   assert.equal(get(null).estimate.percent,null);
   assert.equal(get(null).actual,end.percent-start.percent);
-  assert.equal(get(null,{...tasks[0],status:'terminated',interrupted:true}).estimate.percent,0.25);
+  // Keep the known total for display only. An inferred zero is not a settled share.
+  assert.deepEqual(get(null,{...tasks[0],status:'terminated',interrupted:true}).estimate,
+    {percent:null,pending:false,subtotal:.25,known:2,incomplete:0});
+});
+
+test('stopped turns preserve known shares without manufacturing a zero or clearing pending status',()=>{
+  const stopped={...turn(6,9),status:'terminated'};
+  const get=(left,right)=>comparisons([start,end],[stopped,target],[left,right]).get(target.key).estimate;
+  assert.deepEqual(get(null,null),{percent:null,pending:false});
+  assert.deepEqual(get(null,{percent:0}),{percent:null,pending:false,subtotal:0,known:1,incomplete:0});
+  assert.deepEqual(get({percent:.004,partial:true},{percent:.004}),
+    {percent:null,pending:false,subtotal:.008,known:2,incomplete:1});
+  assert.deepEqual(get({percent:null,pending:true},{percent:1}),{percent:null,pending:true});
+  assert.deepEqual(get({percent:.4},{percent:.6}),{percent:1,pending:false});
 });
 
 test('range totals preserve account, reset, correction, cutoff and full-history checks',()=>{

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ActualUsage} from './quota-actual.mjs';
-import {reconcileUsage} from './quota-reconcile.mjs';
+import {finalizeUsage,reconcileUsage} from './quota-reconcile.mjs';
 
 const source='11111111-1111-4111-8111-111111111111';
 const day=86400000, minute=60000, at=t=>Date.UTC(2026,11,15)+t*minute;
@@ -139,6 +139,94 @@ test('new unfinished work does not undo a previously reconciled lifetime amount'
   assert.equal(view().groups.get('a').actual,.5);
   assert.equal(view().summary.comparison,null);
   assert.equal(view().summary.intervals.length,1);
+});
+
+test('a completed weekly correction stays separate from the next opening zero and new charge',()=>{
+  const prior=(t,p)=>point(t,p,{cycle:at(60)});
+  const next=(t,p)=>point(t,p,{cycle:at(60)+7*day});
+  const later=task('new',80,85);
+  const {view,add}=fixture([first,second,third,later],[.8,.8,.8,.5],
+    [prior(20,2.5),prior(30,3.1),prior(40,4.1)]);
+  const corrected=view().groups.get('c');
+  assert.equal(corrected.actual,4.1);
+  add(next(70,0));add(next(90,.5));
+  const v=view();
+  assert.deepEqual(v.groups.get('c'),corrected);
+  assert.equal(v.groups.get('new').actual,.5);
+  assert.deepEqual(v.summary.comparison,{count:1,actual:.5,estimate:.5});
+  assert.deepEqual(v.summary.intervals,[]);
+  add(next(100,.7));
+  const posted=view();
+  assert.deepEqual(posted.groups.get('c'),corrected);
+  assert.equal(posted.groups.get('new').actual,.7);
+  assert.equal(posted.groups.get('new').count,1);
+  assert.equal(posted.summary.comparison,null);
+  assert.equal(posted.anchors.length,2);
+});
+
+test('an unexplained nonzero opening cannot absorb a previous week into a smaller amount',()=>{
+ const prior=(t,p)=>point(t,p,{cycle:at(60)});
+ const next=(t,p)=>point(t,p,{cycle:at(60)+7*day});
+ for(const opening of [.2,3.3]){
+  const later=task('new',80,85);
+  const {view}=fixture([first,second,third,later],[.8,.8,.8,.5],
+   [prior(20,2.5),prior(30,3.1),prior(40,4.1),next(70,opening),next(90,opening+.5),next(100,opening+.7)]);
+  const v=view();
+  assert.equal(v.groups.get('c').actual,4.1);
+  assert.ok(Math.abs(v.groups.get('new').actual-.5)<1e-9);
+  assert.equal(v.anchors.length,2);
+  assert.ok(Math.abs(v.summary.intervals[0].percent-.2)<1e-9);
+ }
+});
+
+test('final validation rejects a broken group as a whole on every attribution path',()=>{
+ for(const direction of [undefined,'initial','forward','reverse','updated']){
+  for(const flaw of ['hidden','bad count','missing owner','negative','wrong edge','running','orphan','unreadable']){
+   const turns=[{...first},{...second}];
+   const owner={anchorId:'b',direction,count:2,actual:.5,estimate:{percent:.5},fromAt:at(0),toAt:at(20)};
+   const groups=new Map([['a',{anchorId:'b',direction}],['b',owner]]);
+   const summary={comparison:{count:1,estimate:.5,actual:.5},rolling:{initial:1,forward:1,reverse:1,window:1}};
+   if(flaw==='bad count')owner.count=3;
+   if(flaw==='missing owner')groups.delete('b');
+   if(flaw==='negative')owner.actual=-1;
+   if(flaw==='wrong edge')owner.toAt=at(15);
+   if(flaw==='running')turns[0].end=null;
+   if(flaw==='orphan')turns[0].unlinked=true;
+   const visible=flaw==='hidden'?turns.slice(1):turns;
+   const result=finalizeUsage({source,groups,summary,turns,visible,readable:flaw!=='unreadable'});
+   assert.equal(groups.size,0,flaw);
+   assert.ok(result.withheld.has('a'),flaw);
+   assert.equal(summary.comparison,null);
+   assert.equal(summary.rolling,undefined);
+  }
+ }
+});
+
+test('separate segments retain their own corrections without computing a difference across a gap',()=>{
+  for(const batch of [point,partial]){
+    const later=task('new',80,85);
+    const gap=t=>batch(t,null,{status:'unavailable'});
+    const {view,add}=fixture([first,second,later],[.3,.3,.4],
+      [batch(10,.3),batch(20,.6),batch(30,.8),gap(35),batch(40,.9)]);
+    const before=view().groups.get('b');
+    assert.deepEqual([before.count,before.actual],[2,.8]);
+    add(batch(90,1.3));add(gap(100));add(batch(110,1.3));
+    const v=view();
+    assert.deepEqual(v.groups.get('b'),before);
+    assert.equal(v.groups.get('new').actual,1.3-.9);
+    add(batch(120,1.5));
+    assert.equal(view().groups.get('new').actual,1.5);
+    assert.equal(view().anchors.length,1);
+  }
+});
+
+test('an interrupted zero with no usage remains separate from a normal first charge',()=>{
+  const stopped={...first,status:'terminated',interrupted:true};
+  const {view}=fixture([stopped,second],[null,.5],[point(10,0),point(20,.5)]);
+  const v=view();
+  assert.equal(v.groups.get('a').actual,0);
+  assert.equal(v.groups.get('b').actual,.5);
+  assert.equal(v.anchors.length,2);
 });
 
 test('a clean baseline after a revision can support later corrections',()=>{

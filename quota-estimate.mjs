@@ -1,13 +1,30 @@
 import {boundaryAge} from './quota-turns.mjs';
 
-const noUsage = task => task.status === 'terminated' && task.interrupted && !task.tokenHistory?.size;
+const noUsage = task => task.status === 'terminated' && task.interrupted &&
+ !task.historyClipped && !task.native && !task.tokenHistory?.size;
+
+// Coverage only. Never feed an assumed zero into allocation, calibration or
+// charge attribution. A missing sample is eligible only on explicit interruption.
+export function reportedEstimate(task, share) {
+ if (task.status!=='terminated' || task.end==null || task.boundaryOnly || task.unlinked || task.historyClipped || task.native ||
+     share?.percent!=null || share?.pending || share?.partial || share?.workers) return share;
+ if (!task.tokenHistory?.size) {
+  if (!noUsage(task) || task.tokenSample) return share;
+ } else {
+  // A zero after a counter reset cannot erase earlier activity or an unknown baseline.
+  for (const {counts} of task.tokenHistory.values()) {
+   if (counts?.input!==0 || counts.output!==0 || counts.cached!==0) return share;
+  }
+ }
+ return {percent:0,pending:false,partial:false,stoppedZero:true};
+}
 
 // Shares are local estimates in weekly percentage points. An unchanged reading
 // leaves the current allocation interval open, even after a turn completes.
 function settlementWindows(points) {
- const windows = [], epochs = [];
+ const windows = [], epochs = [], unsettled = [];
  let previousAt, sparse = false;
- let anchor, cycleStart = 0, baselineAt;
+ let anchor, resetAt, cycleStart = 0, baselineAt;
  for (const point of points) {
   if (point.at - previousAt > boundaryAge) sparse = true;
   previousAt = point.at;
@@ -20,13 +37,24 @@ function settlementWindows(points) {
    }
   }
   if (!anchor || point.edge !== 'same' || !point.available) {
+   // The last trustworthy reset can drift even when the amount is flat.
+   // A gap cannot settle the unmeasured tail or carry its weights forward.
+   if (anchor && (point.edge === 'renewed' || point.edge === 'break')) {
+    unsettled.push({start:anchor.at,end:resetAt ?? point.at});
+   }
+   if (point.available && unsettled.length) {
+    const tail=unsettled.at(-1);
+    tail.end=Math.min(tail.end,point.at);
+   }
    anchor = point.available ? point : null;
+   resetAt = anchor?.resetAt;
    baselineAt = point.at;
    epochs.push(point);
    sparse = false;
    if (point.edge !== 'correction') cycleStart = windows.length;
    continue;
   }
+  resetAt=point.resetAt ?? resetAt;
   if (point.used <= anchor.used) continue;
   // Only an observed single threshold-to-threshold step can train a scale.
   // A jump later shortened by a correction must not become eligible.
@@ -36,7 +64,7 @@ function settlementWindows(points) {
   anchor = point;
   sparse = false;
  }
- return {windows, open:anchor, epochs};
+ return {windows, open:anchor, epochs, unsettled};
 }
 
 function firstEndingAtOrAfter(windows, at) {
@@ -50,7 +78,7 @@ function firstEndingAtOrAfter(windows, at) {
 }
 
 function accountSteps(points, tasks) {
- const {windows,open,epochs} = settlementWindows(points);
+ const {windows,open,epochs,unsettled} = settlementWindows(points);
  const rows = new Map(), weights = new Map();
  for (const task of tasks) {
   if (task.internal) continue; // Guardian auto-review is not charged to the plan.
@@ -66,7 +94,7 @@ function accountSteps(points, tasks) {
    }
    continue;
   }
-  const row = {percent:null, pending:false, partial:false};
+  const row = {percent:null, pending:false, partial:!!task.historyClipped};
   rows.set(task.key,row);
   let total = 0, previous = {input:0,cached:0,output:0}, previousAt = task.start;
   // Cumulative counters from different origins must never be subtracted.
@@ -84,7 +112,7 @@ function accountSteps(points, tasks) {
       w.weights.set(task.key,(w.weights.get(task.key) ?? 0)+weight);
       w.total += weight;
      } else if (weight && w && at > w.start) w.incomplete = true;
-     else if (weight && open && at > open.at) row.pending = true;
+     else if (weight && (open && at > open.at || unsettled.some(r=>at>r.start && at<r.end))) row.pending = true;
     } else {
      total = NaN;
      if (w && at > w.start) w.incomplete = true;
@@ -96,7 +124,7 @@ function accountSteps(points, tasks) {
    previous = counts;
    previousAt = at;
   }
-  if (total>0 && Number.isFinite(total) && task.model && task.status!=='unknown') weights.set(task.key,total);
+  if (total>0 && Number.isFinite(total) && task.model && task.status!=='unknown' && !task.historyClipped) weights.set(task.key,total);
  }
  for (const w of windows) {
   for (const [key,weight] of w.weights) {
@@ -194,7 +222,7 @@ function baseline(models,prior,current,previous) {
 
 // The task log of a fork can replay completed parent turns with new timestamps.
 // Require provenance, never infer a copy from a short duration or missing tokens.
-export function weeklyAccounting(points, tasks, parents) {
+export function turnIntervals(tasks, parents) {
  const visible = [], links = new Map(), roots = new Map(), orphans = [];
  for (const task of tasks.values()) {
   if (task.internal) continue;
@@ -209,7 +237,7 @@ export function weeklyAccounting(points, tasks, parents) {
     if (!parents.has(parent)) break;
     parent = parents.get(parent).parent;
    }
-   if (lineage.forked && (copy || task.replayed) && task.tokenSample?.origin !== 'native') continue;
+   if (lineage.forked && (copy || task.replayed) && !task.native && task.tokenSample?.origin !== 'native') continue;
    if (owner && !owner.internal && !parents.has(owner.source)) {
     if (!links.has(owner.key)) links.set(owner.key,[]);
     links.get(owner.key).push(task);
@@ -220,29 +248,40 @@ export function weeklyAccounting(points, tasks, parents) {
   }
   visible.push(task);
  }
- const steps = accountSteps(points,visible), shares=steps.rows;
- // Read raw shares first. Nested workers already identify their root turn.
  for (const task of visible) {
   const children = links.get(task.key);
   if (!children) { roots.set(task.key,task); continue; }
-  const own = shares.get(task.key);
-  const share = {...own,percent:own?.percent ?? null,pending:!!own?.pending,
-   partial:!!own?.partial || !own, workers:children.length};
   const bounds = {...task};
   for (const child of children) {
-   const part = shares.get(child.key);
-   if (part?.percent != null) share.percent = (share.percent ?? 0) + part.percent;
-   if (part?.pending) share.pending = true;
-   if (part?.partial || (!part && !(child.interrupted && !child.tokenHistory?.size)) ||
-       (part && part.percent == null && !part.pending)) share.partial = true;
    bounds.start = Math.min(bounds.start,child.start);
    bounds.end = bounds.end == null || child.end == null ? null : Math.max(bounds.end,child.end);
    if (child.status === 'unknown') bounds.status = 'unknown';
   }
-  if (own && own.percent == null && !own.pending) share.partial = true;
-  shares.set(task.key,share);
   roots.set(task.key,bounds);
  }
+ return {visible,links,roots,intervals:[...roots.values(),...orphans]};
+}
+
+export function weeklyAccounting(points, tasks, parents) {
+ const {visible,links,roots,intervals}=turnIntervals(tasks,parents);
+ const steps = accountSteps(points,visible), shares=steps.rows;
+ // Read raw shares first. Nested workers already identify their root turn.
+ for (const task of visible) {
+  const children = links.get(task.key);
+  if (!children) continue;
+  const own = shares.get(task.key);
+  const share = {...own,percent:own?.percent ?? null,pending:!!own?.pending,
+   partial:!!own?.partial || !own, workers:children.length};
+  for (const child of children) {
+   const part = shares.get(child.key);
+   if (part?.percent != null) share.percent = (share.percent ?? 0) + part.percent;
+   if (part?.pending) share.pending = true;
+   if (part?.partial || (!part && !noUsage(child)) ||
+       (part && part.percent == null && !part.pending)) share.partial = true;
+  }
+  if (own && own.percent == null && !own.pending) share.partial = true;
+  shares.set(task.key,share);
+ }
  const calibration=calibrate(steps,tasks,links,roots,parents);
- return {visible,shares,roots,intervals:[...roots.values(),...orphans],calibration};
+ return {visible,shares,roots,intervals,calibration};
 }

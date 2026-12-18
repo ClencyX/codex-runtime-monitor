@@ -130,11 +130,16 @@
 #quota-round-table th:is(.quota-estimate,.quota-actual){position:relative}
 /* Clip the entire scrolling row at the same edge as the two group totals. */
 #quota-round-table thead.has-quota-pin{--pin-height:20px}
+#quota-round-table thead.has-quota-delay{--pin-height:36px}
 #quota-round-table thead.has-quota-pin::after{content:"";position:absolute;inset-inline:0;top:100%;height:min(var(--quota-room,var(--pin-height)),var(--pin-height));background:var(--card);box-shadow:inset 0 -1px var(--line);z-index:-1}
 .quota-pin{position:absolute;inset-inline:0;top:calc(100% + 1px);overflow:hidden}
 .quota-pin>span{display:block;height:var(--pin-height);line-height:19px;white-space:nowrap;background:var(--card);border-bottom:1px solid var(--line);transform:translateY(min(0px,calc(var(--quota-room,100%) - 100%)))}
 .quota-actual .quota-pin>span{background:color-mix(in srgb,var(--teal) 8%,var(--card))}
 .quota-pin strong{font-size:9px;font-weight:650;color:var(--teal)}
+.quota-pin.quota-reference strong{color:var(--ink)}
+#quota-round-table .quota-delay{display:block;margin-top:3px;color:#ad4800;font-size:10px;line-height:1.4;font-weight:700}
+[data-theme="dark"] #quota-round-table .quota-delay{color:#ffab62}
+#quota-round-table .quota-pin .quota-delay{margin-top:0;font-size:9px}
 #quota-round-table .quota-pinned-source .quota-merged{color:transparent}
 #quota-round-table .quota-pinned-source :is(.quota-sum-owner .quota-total,.quota-sum-owner .quota-ref-label,.quota-merged>*){opacity:0}
 #quota-round-table th.quota-token{width:9%}
@@ -353,3 +358,32 @@ body:has(.prefs[open]){overflow:hidden}
  .header-actions{gap:6px}
 }
 @media(max-width:390px){.header-actions{flex-direction:column-reverse;align-items:flex-end}}
+
+/* Session selection and task activity are independent. */
+.session-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px;margin-bottom:7px}
+#session-running-count,.session-state{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+#session-running-count[data-running="true"],.session-state[data-status="running"]{color:var(--teal);font-weight:600}
+#session-running-count[data-running="true"]::before,.session-state[data-status="running"]::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.session-picker{position:relative}
+#sessions,#session-list{color:var(--ink);background:var(--card);border:1px solid color-mix(in srgb,var(--ink) 11%,var(--line));border-radius:8px}
+[data-theme="dark"] #sessions,[data-theme="dark"] #session-list{background:#14202b;border-color:#40505f}
+#sessions,#session-list [role="option"]{display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer}
+#sessions{padding:7px 10px;min-height:36px}
+#sessions:disabled{cursor:default;color:var(--muted)}
+#sessions[aria-expanded="true"],#sessions:focus-visible{border-color:var(--teal);outline:2px solid color-mix(in srgb,var(--teal) 40%,transparent);outline-offset:1px}
+#sessions svg{flex:none;color:var(--muted)}
+#sessions[aria-expanded="true"] svg{transform:rotate(180deg)}
+.session-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#session-list{position:absolute;z-index:10;inset:calc(100% + 5px) 0 auto;max-height:352px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--muted) transparent;padding:4px;box-shadow:0 8px 24px #0002;font-size:13px}
+#session-list.above{inset:auto 0 calc(100% + 5px)}
+#session-list [role="option"]{height:34px;padding:0 9px;border-radius:5px}
+#session-list [role="option"]::before{content:"";width:5px;height:10px;border:solid transparent;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg);margin:0 3px 0 1px}
+#session-list [aria-selected="true"]{background:color-mix(in srgb,var(--teal) 11%,transparent)}
+#session-list [aria-selected="true"]::before{border-color:var(--teal)}
+#session-list [role="option"][aria-disabled="true"]{cursor:default;color:var(--muted)}
+#session-list [aria-disabled="false"]:hover{background:color-mix(in srgb,var(--ink) 9%,transparent)}
+#sessions:focus-visible+#session-list .highlight{outline:1px solid var(--teal);outline-offset:-1px}
+@media(forced-colors:active){
+ #session-list [aria-selected="true"]::before{border-color:Highlight}
+ #session-list .highlight{outline:1px solid Highlight}
+}

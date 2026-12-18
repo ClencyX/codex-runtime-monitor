@@ -1,4 +1,5 @@
-import {rollingEdges,sameCycle} from './quota-actual.mjs';
+import {estimateTotals,rollingEdges,sameCycle} from './quota-actual.mjs';
+import {reportedEstimate} from './quota-estimate.mjs';
 import {buildUsageBounds} from './quota-bounds.mjs';
 
 const epsilon=1e-9;
@@ -7,6 +8,7 @@ const touches=(t,w)=>t.start<w.toAt && (t.end??Infinity)>w.fromAt;
 const covered=(t,w)=>t.start>=w.fromAt && t.end!=null && t.end<=w.toAt;
 const keysOf=items=>new Set(items.map(t=>t.key));
 const sum=(items,fn)=>items.reduce((a,t)=>a+fn(t),0);
+const hasTokens=t=>!!(t.tokenSample?.counts?.input || t.tokenSample?.counts?.output);
 
 // A single family of Token evidence. K measures the same activity as the
 // shared 1% allocation. Use their envelope, never multiply their likelihoods.
@@ -15,7 +17,7 @@ function expected(members,shares,calibration) {
   let low=0, high=0;
   for(const t of members) {
     const s=shares.get(t.key), k=calibration?.get(t.key);
-    if(!s && t.interrupted && !t.tokenHistory?.size)continue;
+    if(!s && reportedEstimate(t,s)?.stoppedZero)continue;
     if(!s || s.partial || s.pending || !(s.percent>0)) {
       if(!k || k.weak || !(k.lower>0) || !(k.upper>=k.lower))return null;
       low+=Math.min(k.lower,k.percent*.7);
@@ -29,20 +31,9 @@ function expected(members,shares,calibration) {
   return high>0 ? {low,high} : null;
 }
 
-function subtotal(members,shares) {
-  let known=0,incomplete=0,percent=0;
-  for(const t of members) {
-    const s=shares.get(t.key);
-    if(!Number.isFinite(s?.percent))continue;
-    known++;percent+=s.percent;
-    if(s.partial || s.pending)incomplete++;
-  }
-  return {percent:known?percent:null,known,incomplete};
-}
-
 function observation(p,createdAt) {
   const {oldEdge,newEdge}=rollingEdges(p.asOf);
-  return {asOf:p.asOf,percent:p.percent,
+  return {asOf:p.asOf,percent:p.percent,cycle:p.cycle,
     fromAt:p.status==='partial'?Math.max(oldEdge,createdAt):createdAt,
     toAt:p.status==='partial'?newEdge:p.asOf};
 }
@@ -108,35 +99,93 @@ function target(members,groups,before,delta,shares,calibration,bounds,additions=
 function collect(usage,source,work,latest,floor) {
   const partial=latest.status==='partial';
   const cycles=partial?usage.rollingCycles(source,work,floor):null;
-  const result=[];
-  for(const p of usage.readings(source)) {
-    const w=observation(p,latest.createdAt);
+  const segments=[];
+  let segment, first, lastGood, gap, periodStart=latest.createdAt;
+  const readings=usage.readings(source);
+  for(const p of readings) {
+    // A lower balance at renewal cannot contain the full earlier total.
+    // Separate the work, without assuming a nonzero opening was zero.
+    // With a continuous balance the earlier work remains in the equation.
+    if(!partial && lastGood && p.status==='available' && p.percent+epsilon<lastGood.percent &&
+       p.scope===latest.scope && !p.provisional && p.asOf>=lastGood.cycle &&
+       p.cycle>lastGood.cycle && sameCycle(p,p) && p.createdAt===latest.createdAt) {
+      periodStart=Math.max(periodStart,lastGood.cycle,p.cycle-7*86400000);
+    }
+    const w=observation(p,periodStart);
+    // Lifetime differences in the table can belong to a completed week.
+    // Recheck those within their own cycle. Partial history still needs
+    // the verified, unchanged bridge supplied by rollingCycles.
+    const eligible=partial?cycles.has(p):sameCycle(p,latest) ||
+      (p.asOf<p.cycle && p.cycle<=latest.asOf);
     if(p.scope!==latest.scope || p.status!==latest.status || p.provisional ||
        p.createdAt!=null && p.createdAt!==latest.createdAt ||
-       !(partial?cycles.has(p):sameCycle(p,latest)) || p.asOf>latest.asOf ||
+       !eligible || p.asOf>latest.asOf ||
        p.asOf<=usage.revisions.get(source) || w.fromAt<floor || w.fromAt>=w.toAt ||
        !usage.complete.has(source) && (latest.coveredFrom==null || latest.coveredFrom>w.fromAt) ||
-       p.asOf<=result.at(-1)?.asOf) {
-      result.length=0;
+       p.asOf<=segment?.at(-1)?.asOf) {
+      gap=p.status==='unavailable' && !p.provisional && p.scope===latest.scope &&
+        p.createdAt===latest.createdAt && lastGood && sameCycle(lastGood,p) &&
+        p.asOf>lastGood.asOf && (segment || gap) ? lastGood : null;
+      segment=null;
       continue;
     }
-    result.push(w);
+    // A gap ends a chain of differences, but cannot undo earlier corrections.
+    if(!segment || !partial && !sameCycle(first,p)) {
+      if(gap && sameCycle(gap,p))w.resumed=observation(gap,periodStart);
+      // Without a verified opening, a lone first zero is not enough.
+      // Keep it only to check for a second zero over the same work.
+      if(!partial && p===readings[0] && p.percent===0 && p.createdAt>=p.cycle-7*86400000 &&
+         Number.isFinite(p.coveredFrom) && p.coveredFrom<=p.createdAt)w.firstZero=true;
+      first=p;
+      segment=[];
+      segments.push(segment);
+    }
+    segment.push(w);
+    lastGood=p;
+    gap=null;
   }
-  const last=result.at(-1);
-  return last?.asOf===latest.asOf && last.percent===latest.percent ? result : [];
+  const last=segment?.at(-1);
+  if(last?.asOf!==latest.asOf || last.percent!==latest.percent)return [];
+  // A single fresh cutoff is not a difference. It can still invalidate
+  // an old group, especially if its left edge now cuts through a turn.
+  return segments;
+}
+
+// Compare a resumed reading with the groups actually on screen. Another
+// isolated reading in between may itself be unsupported. Never subtract
+// either side of a gap to invent a charge for a single turn.
+function priorTotal(work,groups,w) {
+  const before=w.resumed;
+  if(!before)return null;
+  const owners=new Set();
+  let actual=0, at=0, size=0, included=0;
+  for(const t of work) {
+    if(!touches(t,w) && !touches(t,before))continue;
+    if(!covered(t,w) || !covered(t,before) || t.unlinked)return null;
+    const id=groups.get(t.key)?.anchorId, g=groups.get(id);
+    if(!g?.count || g.direction==='reverse' || g.toAt>before.toAt)return null;
+    included++;
+    if(owners.has(id))continue;
+    owners.add(id);
+    size+=g.count;
+    actual+=g.actual;
+    at=Math.max(at,g.lastAt??g.firstAt??g.toAt);
+  }
+  return included && included===size && !close(actual,w.percent)?{at,owners}:null;
 }
 
 function install(members,groups,shares,w,actual,partial) {
   const anchorId=members.at(-1).key, direction='updated';
+  const {estimate:percent,known,incomplete}=estimateTotals(members,shares);
   for(const t of members)groups.set(t.key,{anchorId,direction});
   groups.set(anchorId,{anchorId,direction,count:members.length,actual,
     fromAt:members[0].start,toAt:Math.max(...members.map(t=>t.end)),
-    lastAt:w.asOf,partial,estimate:subtotal(members,shares)});
+    lastAt:w.asOf,partial,estimate:{percent,known,incomplete}});
 }
 
 function summaries(summary,groups) {
   const anchors=[...groups.values()].filter(g=>g.count);
-  const exact=anchors.filter(g=>!g.direction && Number.isFinite(g.estimate.percent) && !g.estimate.pending);
+  const exact=anchors.filter(g=>!g.direction && !g.unconfirmed && Number.isFinite(g.estimate.percent) && !g.estimate.pending);
   summary.comparison=exact.length?{count:exact.length,actual:sum(exact,g=>g.actual),
     estimate:sum(exact,g=>g.estimate.percent)}:null;
   const r=summary.rolling;
@@ -144,29 +193,207 @@ function summaries(summary,groups) {
     r.forward=anchors.filter(g=>g.direction==='forward').length;
     r.reverse=anchors.filter(g=>g.direction==='reverse').length;
     if(!anchors.some(g=>g.direction==='initial'))delete r.initial;
-    if(!r.initial && !r.forward && !r.reverse)delete summary.rolling;
+    if(!anchors.some(g=>g.basis==='window')){
+      delete r.window;
+      delete r.historyAt;
+    }
+    if(!r.initial && !r.forward && !r.reverse && !r.window)delete summary.rolling;
   }
+}
+
+// The same last check applies to measured, rolling and replayed amounts.
+// An invalid group must disappear as a unit, including the single-turn
+// fallback and the independent comparison. Never mutate the replay cache.
+export function finalizeUsage({usage,source,groups,summary,turns,visible,readable,ready,candidate,pending,retainedFrom}) {
+  const rows=new Set(visible.map(t=>t.key));
+  const work=new Map(turns.map(t=>[t.key,t]));
+  const counts=new Map(), invalid=new Set(), withheld=new Set();
+  for(const [key,g] of groups) {
+    const t=work.get(key), id=g.anchorId, owner=groups.get(id);
+    counts.set(id,(counts.get(id)??0)+1);
+    if(!readable || !rows.has(key) || !t || t.unlinked || t.end==null ||
+       !['completed','terminated'].includes(t.status) || !owner || owner.anchorId!==id ||
+       !Number.isFinite(owner.actual) || owner.actual<0 || !covered(t,owner) ||
+       g.direction!==owner.direction || key!==id && g.count!=null)invalid.add(id);
+  }
+  for(const [id,count] of counts)if(groups.get(id)?.count!==count)invalid.add(id);
+  for(const [key,g] of groups)if(invalid.has(g.anchorId)) {
+    groups.delete(key);
+    withheld.add(key);
+  }
+  if(!readable)for(const key of rows)withheld.add(key);
+  if(invalid.size)delete summary.priorAt;
+  summaries(summary,groups);
+  if(!source)summary.comparison=null;
+  // Pick the newest row only after rejecting whole groups. A reference
+  // overlapping any surviving group belongs above the table, never on it.
+  const reference=candidate?.members.size || summary.rolling?.historyAt ? candidate : null;
+  const overlaps=reference && visible.some(t=>reference.members.has(t.key) && groups.has(t.key));
+  const anchorId=reference && !overlaps && visible.find(t=>reference.members.has(t.key))?.key;
+  if(overlaps || summary.rolling?.historyAt)summary.windowSummary=reference.value;
+  if(anchorId) {
+    summary.reference={...reference.value,anchorId};
+    // A historical total can only own the entire visible session. It
+    // cannot replace a disputed group or enter the weekly accuracy sample.
+    if(ready && readable && reference.value.kind==='historical' && !groups.size && !withheld.size &&
+       !pending?.size && rows.size===reference.members.size && visible.every(t=>reference.members.has(t.key)) &&
+       verifiedHistory(usage,source,turns,reference,retainedFrom))summary.reference.assigned=true;
+  }
+  return {withheld,reference,anchorId};
+}
+
+// A lifetime reading may describe a whole completed session even when its
+// creation-week baseline is unknown. This proves only the posted sum of the
+// set. Do not create an opening zero or install it as a weekly difference.
+function verifiedHistory(usage,source,work,reference,retainedFrom) {
+  const latest=usage.active.get(source), ref=reference.value;
+  if(ref.kind!=='historical' || ref.excluded || !(ref.actual>0) || !latest?.cycle ||
+     latest.status!=='available' || latest.provisional || ref.fromAt!==latest.createdAt ||
+     ref.toAt!==latest.asOf || ref.actual!==latest.percent ||
+     ref.fromAt<Math.max(retainedFrom,usage.truncatedAt??0) ||
+     !work.length || work.length!==reference.members.size ||
+     work.some(t=>!reference.members.has(t.key) || !covered(t,ref) || t.end>=latest.cycle-7*86400000 || t.unlinked ||
+       !['completed','terminated'].includes(t.status)))return false;
+
+  // The latest scan may only cover the tail of a large log. An older
+  // verified scan can extend it back to creation only through an overlap.
+  let start=usage.complete.has(source)?ref.fromAt:latest.coveredFrom;
+  if(!Number.isFinite(start))return false;
+  const history=usage.readings(source), windows=[];
+  for(let i=history.length-1;i>=0;i--){
+    const p=history[i];
+    if(p.status!=='available' || p.provisional || p.scope!==latest.scope ||
+       p.createdAt!==latest.createdAt || !sameCycle(p,latest))break;
+    if(p.asOf>=start && Number.isFinite(p.coveredFrom))start=Math.min(start,p.coveredFrom);
+    // Every turn ended before this cycle and every cutoff is in it. Equal
+    // consecutive totals therefore impose the same whole-session equation.
+    // Check coverage for every reading above, and keep replay's inputs intact.
+    if(windows.at(-1)?.percent!==p.percent)windows.push(observation(p,latest.createdAt));
+  }
+  if(start>ref.fromAt || windows[0]?.asOf!==ref.toAt || windows[0].percent!==ref.actual)return false;
+  const range=buildUsageBounds(windows.reverse(),work)?.range(reference.members);
+  return !!range && close(range.min,ref.actual) && close(range.max,ref.actual);
+}
+
+// Only walk back through uninterrupted left-edge cuts. A rise despite
+// departures is evidence of posting, even if the final reading is lower.
+function lastWholeWindow(windows,work,latest,groups,state) {
+  const last=windows.at(-1);
+  if(!work.some(t=>t.start<last.fromAt && (t.end??Infinity)>last.fromAt))return -1;
+  let rise=false, index=-1;
+  for(let i=windows.length-1;i>0;i--) {
+    const w=windows[i], prior=windows[i-1];
+    if(!sameCycle(w,latest) || !sameCycle(prior,latest))break;
+    if(w.percent>prior.percent+epsilon)rise=true;
+    if(work.some(t=>t.start<prior.fromAt && (t.end??Infinity)>prior.fromAt))continue;
+    index=i-1;
+    break;
+  }
+  const whole=windows[index], invalid=new Set();
+  const arrivals=whole && work.some(t=>t.start<last.toAt && (t.end??Infinity)>whole.toAt);
+  // Do not let an earlier merge bypass the historical proof just because
+  // replay populated the group first. An unexplained rise also disputes
+  // narrower forward assignments, but not already departed reverse groups.
+  for(const t of work) {
+    const g=groups.get(t.key);
+    if(!g || g.direction==='reverse')continue;
+    if(g.direction==='updated' && t.start<last.fromAt && t.end>last.fromAt ||
+       rise && whole && !arrivals && touches(t,whole))invalid.add(g.anchorId);
+  }
+  for(const [key,g] of groups)if(invalid.has(g.anchorId)) {
+    groups.delete(key);
+    state.changed=true;
+  }
+  if(rise || !whole || work.some(t=>(t.end??Infinity)>whole.toAt))return -1;
+  return index;
+}
+
+// A flat latest window can identify a total without any new posting.
+// Test the whole unassigned set in the normal task-expiry model, after
+// all corrections. Never feed this inference back as an observation.
+function windowTotal(windows,work,groups,shares,latest,summary,reference,state) {
+  const current=windows.at(-1), ref=reference?.value;
+  if(latest.status!=='partial' || current.asOf!==latest.asOf || current.percent!==latest.percent)return false;
+  const previous=lastWholeWindow(windows,work,latest,groups,state);
+  if(!ref || ref.kind!=='partial' || summary.revised ||
+     current.fromAt!==ref.fromAt || current.toAt!==ref.toAt)return false;
+  const historical=ref.excluded>0;
+  const index=historical?previous:windows.length-1;
+  if(index<1)return false;
+  const history=historical && buildUsageBounds(windows,work);
+  if(historical && !history)return false;
+  const w=windows[index], prior=windows[index-1];
+  if(!(w.percent>0))return false;
+  // A worker crossing the last cutoff or an arrival alongside an exit
+  // needs another complete observation. A pure exit leaves a known subset.
+  const items=work.filter(t=>touches(t,w));
+  if(!items.length || items.some(t=>!covered(t,w) || !covered(t,prior) || t.unlinked ||
+     !['completed','terminated'].includes(t.status) || groups.has(t.key) || state.pending.has(t.key)))return false;
+  const keys=keysOf(items);
+  if(!historical && keys.size!==reference.members.size)return false;
+  for(const key of reference.members)if(!keys.has(key))return false;
+  const prefix=historical?windows.slice(0,index+1):windows;
+  const range=buildUsageBounds(prefix,work)?.range(keys);
+  if(!range || !close(range.min,w.percent) || !close(range.max,w.percent))return false;
+  if(historical) {
+    // The old amount must still be feasible, not necessarily final.
+    // Later cuts can hide simultaneous expiry and delayed posting.
+    const check=history.range(keys);
+    if(!check || check.min>w.percent+epsilon || check.max<w.percent-epsilon ||
+       summary.intervals.some(i=>i.fromAt<w.toAt && i.toAt>w.fromAt))return false;
+  }
+  // Keep the combined-group wire format for dashboards still open during
+  // an upgrade. Older clients treat unknown directions as two-point deltas.
+  install(items,groups,shares,w,w.percent,true);
+  const {lookbackMinutes,delayMinutes}=ref;
+  Object.assign(groups.get(items.at(-1).key),{basis:'window',fromAt:w.fromAt,toAt:w.toAt,lookbackMinutes,delayMinutes});
+  summary.rolling??={lookbackMinutes,delayMinutes,forward:0,reverse:0};
+  summary.rolling.window=1;
+  if(historical){
+    groups.get(items.at(-1).key).historical=true;
+    summary.rolling.historyAt=w.asOf;
+  }
+  return true;
 }
 
 // Work only with complete observations. Keep clipped intermediate readings
 // in the equations without turning them into artificial per-turn boundaries.
-function replay(windows,work,groups,shares,calibration,latest,summary) {
+function replay(windows,work,groups,shares,calibration,latest,summary,state) {
   const partial=latest.status==='partial';
-  let previous, waiting, changed=false, passes=0;
+  let previous, waiting;
   for(const [index,w] of windows.entries()) {
     const items=work.filter(t=>touches(t,w));
     if(items.some(t=>!covered(t,w)))continue;
     const keys=keysOf(items), prior=previous;
     previous={...w,keys,items};
-    if(!prior || !items.length || !prior.items.length || w.percent<prior.percent) {
+    if(!items.length || prior && (w.percent<prior.percent || prior.items.some(t=>!keys.has(t.key)))) {
       waiting=null;
       continue;
     }
-    const left=prior.items.some(t=>!keys.has(t.key));
-    if(left){waiting=null;continue;}
+    // A zero before the first posting is not proof of zero cost. Require
+    // an observed opening or a supported initial group, never promote a
+    // bare first cutoff in an incomplete history into a lifetime baseline.
+    if(w.percent===0) {
+      const owner=groups.get(groups.get(items[0].key)?.anchorId);
+      const opening=(prior?.firstZero && prior.items.length===items.length) ||
+        prior?.items.length===0 || waiting?.keys.size===0 ||
+        (w.resumed?.percent===0 && (items.some(t=>state.pending.has(t.key)) ||
+          !work.some(t=>touches(t,w.resumed)))) ||
+        (owner?.actual===0 && owner.toAt===w.toAt);
+      if(opening && items.every(t=>!t.unlinked && ['completed','terminated'].includes(t.status)) &&
+         items.some(t=>hasTokens(t) || shares.get(t.key)?.percent>0 || shares.get(t.key)?.pending)) {
+        waiting={keys:new Set()};
+        for(const key of keys)state.pending.add(key);
+        continue;
+      }
+    }
+    if(!prior?.items.length){waiting=null;continue;}
     const additions=items.filter(t=>!prior.keys.has(t.key));
     const delta=w.percent-prior.percent;
-    if(!delta) {
+    // After a gap only compare membership. Two new complete readings
+    // may certify a replacement total, never a difference across the gap.
+    const replacement=!delta && !additions.length && w.percent>0 && priorTotal(work,groups,prior);
+    if(!delta && !replacement) {
       if(additions.length)waiting??=prior;
       continue;
     }
@@ -193,7 +420,7 @@ function replay(windows,work,groups,shares,calibration,latest,summary) {
     // observation with no possible work must not be explained away.
     // Never let a later unfinished task erase an earlier correction.
     // Over budget, retain the observed total without narrowing its owner.
-    const narrow=passes++<12 && index<64;
+    const narrow=state.passes++<12 && index<64;
     const prefix=narrow?windows.slice(0,index+1):[prior,w];
     const bounds=narrow?models(prefix,work,latest.createdAt,partial):
       {current:buildUsageBounds(prefix,work),allows:()=>false};
@@ -202,7 +429,7 @@ function replay(windows,work,groups,shares,calibration,latest,summary) {
     if(!range || !close(range.min,w.percent) || !close(range.max,w.percent))continue;
 
     let pick;
-    if(idle && !delayed)pick=target(items,groups,prior.percent,delta,shares,calibration,bounds);
+    if(idle && !delayed && !replacement)pick=target(items,groups,prior.percent,delta,shares,calibration,bounds);
     if(oversized && !delayed)pick=target(prior.items,groups,prior.percent,delta,shares,calibration,bounds,additions);
     if(delayed && !oversized) {
       // A flat observation need not mean zero use. Include the waiting
@@ -226,15 +453,14 @@ function replay(windows,work,groups,shares,calibration,latest,summary) {
       install(items,groups,shares,w,w.percent,partial);
     }
     summary.intervals=summary.intervals.filter(i=>i.fromAt<w.fromAt || i.toAt>w.toAt);
-    changed=true;
+    state.changed=true;
   }
-  if(changed)summaries(summary,groups);
 }
 
 // Bound the expensive solve to a single selected chat; snapshots can poll
 // multiple times each second. Cache only derived rows, never raw prompts.
 const cache=new WeakMap();
-export function reconcileUsage(usage,source,turns,shares,calibration,groups,summary,retainedFrom) {
+export function reconcileUsage(usage,source,turns,shares,calibration,groups,summary,retainedFrom,reference) {
   const latest=usage.active.get(source);
   if(!latest || latest.provisional || !Number.isFinite(latest.createdAt) ||
      !Number.isFinite(latest.asOf) || !latest.cycle ||
@@ -242,22 +468,54 @@ export function reconcileUsage(usage,source,turns,shares,calibration,groups,summ
   const work=turns.filter(t=>t.source===source && !t.internal)
     .sort((a,b)=>a.start-b.start || a.key.localeCompare(b.key));
   if(!work.length || work.length>12000)return;
-  const windows=collect(usage,source,work,latest,Math.max(retainedFrom,usage.truncatedAt??0));
-  if(windows.length<2)return;
-  const signature=JSON.stringify([source,latest.scope,latest.status,windows,
+  const segments=collect(usage,source,work,latest,Math.max(retainedFrom,usage.truncatedAt??0));
+  if(!segments.length)return;
+  const signature=JSON.stringify([source,latest.scope,latest.status,latest.cycle,summary.revised,segments,
+    reference && [reference.value,[...reference.members]],
     work.map(t=>[t.key,t.start,t.end,t.status,t.unlinked,!!t.interrupted,!!t.tokenHistory?.size,
-      shares.get(t.key),calibration?.get(t.key)]),[...groups],summary.intervals,summary.rolling]);
+      hasTokens(t),
+      reportedEstimate(t,shares.get(t.key)),calibration?.get(t.key)]),[...groups],summary.intervals,summary.rolling]);
   const old=cache.get(usage);
   if(signature===old?.signature) {
     groups.clear();
     for(const [id,g] of old.groups)groups.set(id,{...g, ...(g.estimate?{estimate:{...g.estimate}}:{})});
     summary.intervals=old.intervals.map(i=>({...i}));
     summary.comparison=old.comparison?{...old.comparison}:null;
+    if(old.priorAt)summary.priorAt=old.priorAt;
     if(old.rolling)summary.rolling={...old.rolling};
     else delete summary.rolling;
-    return;
+    return old.pending;
   }
-  replay(windows,work,groups,shares,calibration,latest,summary);
-  cache.set(usage,{signature,groups:structuredClone(groups),intervals:structuredClone(summary.intervals),
+  const state={passes:0,changed:false,pending:new Set()};
+  for(const windows of segments)replay(windows,work,groups,shares,calibration,latest,summary,state);
+  const last=segments.at(-1);
+  if(windowTotal(last,work,groups,shares,latest,summary,reference,state))state.changed=true;
+  const prior=last.length===1 && priorTotal(work,groups,last[0]);
+  if(prior) {
+    summary.priorAt=prior.at;
+    for(const id of prior.owners)if(!groups.get(id).direction)groups.get(id).unconfirmed=true;
+    state.changed=true;
+  }
+  // Keep the original groups available to the solver. Only withhold a
+  // zero that is still unresolved after replay, including its whole group.
+  const {pending}=state;
+  if(pending.size) {
+    const withheld=new Set();
+    for(const key of pending) {
+      const id=groups.get(key)?.anchorId;
+      const owner=groups.get(id);
+      // A first partial total is already labelled as provisional usage.
+      if(owner?.actual===0 && !owner.direction)withheld.add(id);
+    }
+    for(const [key,g] of groups) {
+      if(!withheld.has(g.anchorId)){pending.delete(key);continue;}
+      groups.delete(key);
+      pending.add(key);
+      state.changed=true;
+    }
+  }
+  if(state.changed)summaries(summary,groups);
+  cache.set(usage,{signature,pending,priorAt:summary.priorAt,groups:structuredClone(groups),intervals:structuredClone(summary.intervals),
     comparison:summary.comparison && {...summary.comparison},rolling:summary.rolling && {...summary.rolling}});
+  return pending;
 }

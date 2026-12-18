@@ -1,5 +1,21 @@
 # Changelog / 更新记录
 
+## v0.1.14 — 2026-12-18
+
+### What's new
+
+- **Find running sessions at a glance.** The session picker shows the number of running sessions and lists them first. A teal dot marks each running session. A check mark identifies the session you’re viewing. Status updates in place while the list is open. Reopen it to refresh the order.
+- **Spot possible delays in weekly usage.** A group shows **Awaiting posting** in orange when its actual usage is less than half the sum of its settled estimates and the gap exceeds 0.02 percentage points. If the totals up to the official cutoff are close and later groups exceed their estimates, the label may change to **Cross-group posting?** Estimate errors can cause the same pattern. Neither label changes the totals.
+- Fixed issues with weekly usage attribution, settlement status and session switching.
+
+---
+
+### 更新内容
+
+- **切换会话时一眼看出哪些还在运行。** 列表顶部显示运行中的会话数，打开时这些会话排在前面。青色圆点和「运行中」标明任务状态，勾选表示正在查看的会话。列表展开时状态实时更新，位置保持不变，下次打开时再排序。
+- **实际周耗明显偏低时提示「等待延迟入账」。** 一组多轮任务的实际周耗不足已结算预估合计的一半，且相差超过 0.02 个百分点时，合计下方会显示橙色提示。如果截至官方统计时间的实际与预估合计接近，后续分组的实际周耗又高于预估，提示可能改为「可能存在跨组补录」。预估误差也可能触发提示，两种提示都不改变统计结果。
+- 修复了周耗归属、结算状态和会话切换中的多处问题。
+
 ## v0.1.12 — 2026-12-16
 
 ### What's new

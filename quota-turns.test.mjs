@@ -167,6 +167,30 @@ test('partial reference appears once in the actual column and updates without ch
  }
 });
 
+test('an assigned historical sum retains its label and uses the normal teal total in both languages',()=>{
+ const {ui,get,ctx}=quotaView();
+ const ref={kind:'historical',anchorId:'last',fromAt:start-7200000,toAt:start,
+  count:2,known:1,incomplete:0,excluded:0,estimate:.48,actual:1.274};
+ const q={rounds:['last','first'].map(id=>({id,startAt:start-3600000,referenceAnchor:'last'})),
+  official:{enabled:true,status:'available',historical:true,percent:ref.actual,reference:ref},
+  turnTotals:{count:2,known:1,estimate:.48}};
+ const actual=()=>get('quota-history').children[0].children[4];
+ for(const lang of ['zh-CN','en']){
+  const en=lang==='en';ctx.CodexMonitorI18n.setLanguage(lang);
+  for(const assigned of [false,true,false]){
+   ref.assigned=assigned;q.turnTotals.settled=assigned?2:0;q.turnTotals.actual=assigned?ref.actual:null;
+   ui.render(q);
+   assert.equal(actual().textContent,en?'Past total':'历史累计');
+   assert.equal(actual().className,assigned?'quota-merged':'quota-merged quota-reference');
+   assert.equal(actual().rowSpan,2);assert.equal(actual().children[1].textContent,'1.27%');
+   assert.match(get('quota-actual-sum').textContent,assigned?/2\/2.*1\.27%/:/0\/2.*—/);
+   assert.match(actual().title,assigned?(en?/Included in the session total/:/已计入会话合计/):
+    (en?/For reference only/:/仅供对照/));
+   assert.match(get('quota-actual-heading').title,en?/excluded from this week/:/未计入本周新增/);
+  }
+ }
+});
+
 test('official session totals stay separate from per-turn usage and estimates in both languages',()=>{
   const {ui,get,ctx}=quotaView();
   const row={id:'a',startAt:start,weeklyEstimate:{percent:0.7},tokens:{input:1200,output:20,cached:1000}};
@@ -275,6 +299,62 @@ test('cached partial groups display the original cutoff and failure time, then c
  }
 });
 
+test('window totals carry an inference badge, a single cutoff and partial estimate counts in both languages',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:2,direction:'updated',basis:'window',lookbackMinutes:10125,delayMinutes:45,
+  fromAt:start-10125*60000,toAt:start-45*60000,lastAt:start,actual:0.496,estimate:{percent:.48,known:1,incomplete:0}};
+ const q={official:{enabled:true,status:'partial',percent:group.actual,rolling:{window:1,forward:0,reverse:1}},
+  rounds:[{id:'last',startAt:start-3600000,weeklyComparison:group,weeklyEstimate:{percent:.48}},
+          {id:'first',startAt:start-7200000,weeklyComparison:{anchorId:'last',direction:'updated'}}]};
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);ui.render(q);
+  const [, , ,estimate,actual]=get('quota-history').children[0].children,en=lang==='en';
+  assert.equal(actual.rowSpan,2);assert.match(actual.children[0].textContent,/0\.50%/);
+  assert.equal(actual.children[1].textContent,en?'Window estimate':'窗口累计推算');
+  assert.equal(estimate.children[0].textContent,en?'Known sum':'已知合计');
+  assert.match(actual.title,en?/arrive later/:/后续可能补录/);assert.match(actual.title,/1\/2/);
+  assert.match(get('quota-actual-heading').title,en?/Window total 1.*Reverse 1/:/窗口累计 1 组.*反向 1 组/);
+  assert.doesNotMatch(actual.title,/undefined|NaN|→/);
+ }
+});
+
+test('an earlier group after a gap is marked in both languages until reconfirmed',()=>{
+ const {ui,get,ctx}=quotaView();
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  const official={enabled:true,status:'available',percent:5.1,asOf:start+10000,priorAt:start};
+  ui.render({official,rounds:[]});
+  const gap=lang==='en'?/changed after a gap/:/读数中断后累计有变化/;
+  assert.match(get('quota-official').textContent,gap);
+  delete official.priorAt;
+  ui.render({official,rounds:[]});
+  assert.doesNotMatch(get('quota-official').textContent,gap);
+ }
+});
+
+test('a prior window names its own cutoff and keeps the latest partial out of the header in both languages',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:2,direction:'updated',basis:'window',historical:true,
+  lookbackMinutes:10125,delayMinutes:45,fromAt:start-10125*60000,toAt:start-45*60000,lastAt:start,
+  actual:32.5326,estimate:{percent:32,known:2,incomplete:0}};
+ const q={official:{enabled:true,status:'partial',percent:24.1982,asOf:start+3600000,
+   rolling:{window:1,forward:0,reverse:1,historyAt:start},windowSummary:{actual:24.1982,excluded:1}},
+  turnTotals:{count:85,settled:85,actual:37.1463,known:82,estimate:37.46},
+  rounds:[{id:'last',startAt:start-3600000,weeklyComparison:group},
+          {id:'first',startAt:start-7200000,weeklyComparison:{anchorId:'last',direction:'updated'}}]};
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);ui.render(q);
+  const cell=get('quota-history').children[0].children[4],en=lang==='en';
+  assert.equal(cell.children[1].textContent,en?'Prior window estimate':'历史窗口累计推算');
+  assert.match(cell.children[0].textContent,/32\.53%/);
+  const info=get('quota-official').textContent;
+  assert.match(info,en?/24\.20%.*for reference only/:/24\.20%.*仅供参考/);
+  const cutoff=new Date(start).toLocaleString(ctx.CodexMonitorI18n.locale(),{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+  assert.ok(info.endsWith(cutoff));
+  assert.match(get('quota-actual-sum').textContent,/85\/85.*37\.15%/);
+ }
+});
+
 test('first partial shows a single cutoff and known estimate in both languages and updates in place',()=>{
  const {ui,get,ctx}=quotaView();
  const group={anchorId:'last',count:2,direction:'initial',lookbackMinutes:10125,delayMinutes:45,
@@ -325,6 +405,271 @@ test('rolling amounts carry a localized direction and show the two source readin
  ui.render(q);assert.equal(cells()[4].children[1].textContent,'Forward');
  assert.equal(cells()[4].children[0].textContent,'0.54%');
  assert.equal(cells()[3].children.length,0);
+});
+
+test('a severe group shortfall adds a localized posting notice below the total without changing any charges',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:8,fromAt:start-20000,toAt:start,actual:.7694729009,
+  estimate:{percent:7.6008624439,pending:false}};
+ const q={rounds:Array.from({length:8},(_,i)=>({id:i?'r'+i:'last',startAt:start-1000*(i+1),
+  weeklyComparison:i?{anchorId:'last'}:group})),official:{enabled:true,status:'available',percent:group.actual},
+  turnTotals:{count:20,known:20,estimate:11.477,settled:8,actual:group.actual}};
+ const render=()=>{
+  const before=JSON.stringify(q);ui.render(q);
+  assert.equal(JSON.stringify(q),before);
+  return get('quota-history').children[0].children[4];
+ };
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  const en=lang==='en',cell=render();
+  assert.equal(cell.rowSpan,8);
+  assert.equal(cell.textContent,en?'8 turns':'共 8 轮');
+  assert.equal(cell.children[0].textContent,en?'Total 0.77%':'合计 0.77%');
+  assert.equal(cell.children[1].tagName,'strong');
+  assert.equal(cell.children[1].className,'quota-delay');
+  assert.equal(cell.children[1].textContent,en?'Awaiting posting':'等待延迟入账');
+  assert.match(cell.title,en?/estimate may be too high/:/也可能是预估偏高/);
+  assert.match(get('quota-actual-sum').textContent,/8\/20.*0\.77%/);
+  assert.equal(render(),cell);
+  group.actual=7.6;
+  assert.equal(render().children.length,1);
+  assert.doesNotMatch(render().title,/0\.02/);
+  group.actual=.7694729009;
+ }
+});
+
+// Each synthetic group has a turn count, estimate, posted amount and optional idle increase.
+function postingSession(samples,prepare){
+ const source='11111111-1111-4111-8111-111111111111',now=start+100000;
+ const ledger=new QuotaLedger({since:start,now:()=>now,actualEnabled:true});
+ ledger.actual.complete.add(source);
+ let n=0,percent=0;
+ const shares=new Map();
+ for(const [count,estimate,actual,late] of samples){
+  for(let i=0;i<count;i++){
+   const at=start+1000*(++n),turn='task-'+n;
+   ledger.restore({type:'task',source,turn,start:at,end:at+100,status:'completed'});
+   shares.set(source+':'+turn,{percent:estimate/count,pending:false});
+  }
+  for(const [delay,value] of [[500,actual],[750,late]]){
+   if(value==null)continue;
+   percent+=value;
+   const asOf=start+1000*n+delay;
+   ledger.actual.update([{source,createdAt:start,at:asOf,asOf,cycle:start+week,scope:'f'.repeat(64),
+    coveredFrom:start,grouped:false,status:'available',percent}],now);
+  }
+ }
+ const view=(offset=0,limit=100)=>ledger.snapshot(now,source,{offset,limit});
+ prepare?.(ledger,shares);
+ view();
+ ledger.estimates=shares;
+ return {view,shares,latest:ledger.actual.active.get(source)};
+}
+
+test('a later surplus changes only the notice, including a cached owner, a clipped page and its continuation',()=>{
+ const {ui,get,ctx}=quotaView();
+ const {view,latest,shares}=postingSession([[4,6,2,.5],[3,2,3.5],[3,2,3],[2,2,2.8]]);
+ const q=view(),owner=q.rounds[8].weeklyComparison;
+ assert.deepEqual(q.turnTotals,{count:12,known:12,incomplete:0,estimate:12,settled:12,actual:11.8});
+ assert.deepEqual(q.official.comparison,{count:3,actual:9.3,estimate:6});
+ assert.equal(owner.direction,'updated');
+ assert.equal(owner.actual,2.5);
+ assert.deepEqual(q.rounds.filter(r=>r.weeklyComparison.possibleCrossPosting).map(r=>r.id),[owner.anchorId]);
+ assert.deepEqual(view(8,1).rounds[0].weeklyComparison,owner);
+ assert.deepEqual(view(10,1).roundPage.continuation,owner);
+ const show=()=>{
+  const page=view(8,2),before=structuredClone(page);
+  ui.render(page);
+  assert.deepEqual(page,before);
+  return get('quota-history').children[0].children[4];
+ };
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  const en=lang==='en',cell=show();
+  assert.equal(cell.rowSpan,2);
+  assert.equal(cell.children[0].textContent,en?'Total 2.50%':'合计 2.50%');
+  assert.equal(cell.children[1].textContent,en?'Cross-group posting?':'可能存在跨组补录');
+  assert.equal(cell.children[1].className,'quota-delay');
+  assert.equal(cell.children[2].textContent,en?'Combined estimate':'合并推算');
+  assert.match(cell.title,en?/later groups/i:/后续分组/);
+  assert.match(get('quota-actual-sum').textContent,/12\/12.*11\.80%/);
+  assert.equal(show(),cell);
+  // Losing the current reading must invalidate the cached hint, not the amount.
+  latest.stale=true;
+  const cached=show();
+  assert.equal(cached.children[1].textContent,en?'Awaiting posting':'等待延迟入账');
+  assert.equal(cached.children[0].textContent,cell.children[0].textContent);
+  delete latest.stale;
+  assert.equal(show().children[1].textContent,cell.children[1].textContent);
+ }
+ // The newest group has one pending estimate. The two middle groups suffice on their own.
+ const [penultimate,last]=[...shares.values()].slice(-2);
+ penultimate.percent=1.9;
+ Object.assign(last,{percent:null,pending:true});
+ const pending=view();
+ assert.equal(pending.turnTotals.known,11);
+ assert.equal(pending.rounds[0].weeklyEstimate.pending,true);
+ assert.equal(pending.rounds[8].weeklyComparison.possibleCrossPosting,true);
+ last.pending=false;
+ assert.equal(view().rounds[8].weeklyComparison.possibleCrossPosting,undefined);
+});
+
+test('the cross-group hint needs close totals and a later, independently settled surplus',()=>{
+ const marked=q=>q.rounds.some(r=>r.weeklyComparison?.possibleCrossPosting);
+ const check=samples=>marked(postingSession(samples).view());
+ assert.equal(check([[2,4,1.5],[2,3,5.5]]),true);
+ assert.equal(check([[2,3,5.5],[2,4,1.5]]),false); // excess came first
+ assert.equal(check([[2,4,1.5],[2,3,4.5]]),false); // total still low
+ assert.equal(check([[2,4,1.5],[2,3,6.5]]),false); // total too high
+ assert.equal(check([[2,4,1.5],[2,3,5.15]]),true); // within 5%, before rounding
+ assert.equal(check([[2,4,1.5],[2,3,5.149]]),false);
+ assert.equal(check([[2,3,4.5],[2,4,1.5],[2,3,4]]),false); // most of the surplus came earlier
+ const merged=postingSession([[8,6,2.5],[2,2,5.5]]).view();
+ assert.equal(merged.rounds[0].weeklyComparison.count,10);
+ assert.equal(marked(merged),false);
+ const {view,shares}=postingSession([[8,6,2.5],[2,3,6.5]]);
+ const [a,b]=[...shares.values()].slice(-2);
+ a.percent=2.9;
+ Object.assign(b,{percent:null,pending:true});
+ assert.equal(marked(view()),false); // an unfinished group cannot supply the surplus
+ Object.assign(b,{percent:.1,pending:false,partial:true});
+ assert.equal(marked(view()),false);
+ b.partial=false;
+ assert.equal(marked(view()),true);
+});
+
+test('cross-group hints ignore later work but never skip a turn cut by the official cutoff',()=>{
+ const samples=[[4,4,1.5],[2,3,5.5],[3,9]];
+ const {view}=postingSession(samples,(ledger,shares)=>{
+  const [next,partial,running]=[...ledger.tasks.values()].slice(-3);
+  next.start-=500; // Starts exactly at the cutoff.
+  shares.get(partial.key).partial=true;
+  running.end=null;
+  running.status='running';
+  shares.set(running.key,{pending:true,percent:null});
+ });
+ const q=view();
+ assert.deepEqual(q.turnTotals,{count:9,known:8,incomplete:1,estimate:13,settled:6,actual:7});
+ assert.equal(q.official.table.count,6);
+ assert.equal(q.official.table.estimate,7);
+ assert.equal(q.rounds[5].weeklyComparison.possibleCrossPosting,true);
+ assert.equal(view(6,1).roundPage.continuation.possibleCrossPosting,true);
+ const clipped=postingSession(samples,ledger=>{[...ledger.tasks.values()][6].start-=501;}).view();
+ assert.equal(clipped.official.table.excluded,1);
+ assert.equal(clipped.rounds.some(r=>r.weeklyComparison?.possibleCrossPosting),false);
+});
+
+test('only a verified stopped zero can pass the hint check without joining settled samples',()=>{
+ const stop=(ledger,shares)=>{
+  const [first,second]=ledger.tasks.values();
+  first.status='terminated';
+  first.interrupted=true;
+  shares.get(second.key).percent+=shares.get(first.key).percent;
+  shares.set(first.key,{percent:null,pending:false,partial:false});
+ };
+ // Exercise both a direct known subtotal and a revised group followed by new work.
+ for(const samples of [[[4,4,1.5],[2,3,5.5]],[[4,4,1.2,.3],[2,3,5.5],[3,9]]]){
+  const {ui,get}=quotaView();
+  const {view,shares}=postingSession(samples,stop);
+  const q=view(),index=q.rounds.length-4,g=q.rounds[index].weeklyComparison;
+  assert.equal(q.rounds.at(-1).weeklyEstimate.stoppedZero,true);
+  assert.equal([...shares.values()][0].percent,null);
+  assert.deepEqual(g.settledEstimate,{count:3,percent:4});
+  assert.deepEqual(q.official.comparison,{count:1,actual:5.5,estimate:3});
+  assert.equal(g.possibleCrossPosting,true);
+  ui.render(view(index,2));
+  const cell=get('quota-history').children[0].children[4];
+  assert.equal(cell.children[1].textContent,'可能存在跨组补录');
+  assert.match(cell.title,/3\/4/);
+ }
+ const missing=postingSession([[8,4,1.5],[2,3,5.5]],(ledger,shares)=>{
+  stop(ledger,shares);
+  ledger.tasks.values().next().value.interrupted=false;
+ }).view();
+ assert.equal(missing.official.table.known,9);
+ assert.equal(missing.rounds.at(-1).weeklyEstimate.stoppedZero,undefined);
+ assert.equal(missing.rounds[2].weeklyComparison.possibleCrossPosting,undefined);
+});
+
+test('a group made entirely of display zeros cannot establish a later surplus',()=>{
+ for(const count of [1,2]){
+  const q=postingSession([[4,4,1.5],[count,0,2.5]],(ledger,shares)=>{
+   for(const task of [...ledger.tasks.values()].slice(-count)){
+    task.status='terminated';
+    task.interrupted=true;
+    shares.delete(task.key);
+   }
+  }).view();
+  assert.equal(q.turnTotals.estimate,q.turnTotals.actual);
+  assert.equal(q.rounds[0].weeklyEstimate.stoppedZero,true);
+  assert.equal(q.rounds[count].weeklyComparison.possibleCrossPosting,undefined);
+ }
+});
+
+test('posting notices require comparable multi-turn totals beyond both thresholds',()=>{
+ const {ui,get}=quotaView();
+ const show=(actual,percent,estimate={},extra={})=>{
+  const group={anchorId:'a',count:2,fromAt:start-10000,toAt:start,actual,estimate:{percent,...estimate},...extra};
+  ui.render({rounds:[{id:'a',startAt:start-1,weeklyComparison:group}],
+   official:{enabled:true,status:'available',percent:actual},turnTotals:{count:20,estimate:20,settled:2,actual}});
+  return get('quota-history').children[0].children[4].children.some(n=>n.className==='quota-delay');
+ };
+ assert.equal(show(.5,1),false);
+ assert.equal(show(.5,1,{},{possibleCrossPosting:true}),false);
+ assert.equal(show(.01,.03,{},{possibleCrossPosting:true}),false);
+ assert.equal(show(.499,1),true);
+ assert.equal(show(.01,.03),false);
+ assert.equal(show(.01,.031),true);
+ assert.equal(show(.8,.7),false);
+ assert.equal(show(.77,null),false);
+ for(const e of [{partial:true},{pending:true},{known:0},{known:2,incomplete:1}]){
+  assert.equal(show(.77,7.6,e),false);
+ }
+ assert.equal(show(.77,7.6,{known:1,incomplete:0}),true);
+ assert.equal(show(.77,7.6,{known:1,incomplete:0},{direction:'updated',lastAt:start}),true);
+ assert.equal(show(.5,null,{known:1,subtotal:1}),false);
+ assert.equal(show(.01,null,{known:1,subtotal:.03}),false);
+ assert.equal(show(.01,null,{known:1,subtotal:.031}),true);
+ // The display sum can include partial estimates. Only settled turns count for the notice.
+ const mixed={known:2,incomplete:1,subtotal:7.6};
+ assert.equal(show(.77,null,mixed),false);
+ assert.equal(show(.77,null,mixed,{settledEstimate:{count:1,percent:1.5}}),false);
+ assert.equal(show(.77,null,mixed,{settledEstimate:{count:1,percent:1.6}}),true);
+ assert.equal(show(.77,7.6,{}, {count:1}),false);
+ assert.equal(show(.77,7.6,{},{direction:'reverse',before:1,after:.23,firstAt:start-10000,lastAt:start,
+  lookbackMinutes:10125,delayMinutes:45}),false);
+ assert.equal(show(.77,7.6,{known:2,incomplete:0},{direction:'updated',lastAt:start}),true);
+ assert.equal(show(7,7.6,{known:2,incomplete:0},{direction:'updated',lastAt:start}),false);
+});
+
+test('a known subtotal can warn about delayed posting while preserving coverage and actual usage',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:14,fromAt:start-9000,toAt:start,actual:.4058324,
+  estimate:{percent:null,pending:false,subtotal:4.0923808,known:13,incomplete:0}};
+ const q={official:{enabled:true,status:'available',percent:.4058324,asOf:start},
+  rounds:[{id:'last',startAt:start-500,weeklyComparison:group,weeklyEstimate:{percent:.214}},
+   {id:'stopped',status:'terminated',startAt:start-1000,weeklyComparison:{anchorId:'last'},weeklyEstimate:{percent:null}}]};
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  ui.render(q);
+  const [first,second]=get('quota-history').children;
+  const [estimate,actual]=first.children.slice(3,5);
+  assert.equal(estimate.textContent,'*0.21%');
+  assert.equal(estimate.children[0].textContent,lang==='en'?'Known sum':'已知合计');
+  assert.equal(estimate.children[1].textContent,'*4.09%');
+  assert.match(estimate.title,/13\/14/);
+  assert.match(estimate.title,/4\.0923808%/);
+  assert.equal(second.children[3].textContent,'—');
+  assert.equal(actual.children[0].textContent,lang==='en'?'Total 0.41%':'合计 0.41%');
+  assert.equal(actual.children[1]?.textContent,lang==='en'?'Awaiting posting':'等待延迟入账');
+  assert.match(actual.title,/13\/14/);
+  assert.match(actual.title,/4\.09%/);
+  if(lang==='en')assert.doesNotMatch(actual.title,/[\u3400-\u9fff]/);
+  group.actual=2.1;
+  ui.render(q);
+  assert.equal(get('quota-history').children[0].children[4].children.length,1);
+  group.actual=.4058324;
+ }
 });
 
 test('merged weekly totals stay aligned with the last turn across pages, cache reuse and language changes',()=>{
@@ -474,7 +819,7 @@ test('closed sequential turns share one weekly jump across sessions and survive 
  }
 });
 
-test('an interrupted turn without usage stays blank and does not block its peers',()=>{
+test('an interrupted turn without usage counts as a zero estimate until real usage arrives',()=>{
  const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,r){records.push(r);}};
  const f=setup({journal}); f.point(0,0,10);
  f.event(1,'task_started','stopped'); f.event(2,'task_started','peer','b');
@@ -490,10 +835,29 @@ test('an interrupted turn without usage stays blank and does not block its peers
  for(const ledger of [f.ledger,restored]){
   assert.equal(peer(ledger),1);
   const row=ledger.snapshot(start+10,'a').rounds[0];
-  assert.equal(row.tokens,null);assert.equal(row.weeklyEstimate,null);
+  assert.equal(row.tokens,null);
+  assert.equal(row.weeklyEstimate.percent,0);
+  assert.equal(row.weeklyEstimate.stoppedZero,true);
+  assert.equal(ledger.snapshot(start+10,'a').turnTotals.known,1);
  }
  log('a','stopped',3);
  assert.equal(peer(f.ledger),0.5);assert.equal(f.row('stopped').weeklyEstimate.percent,0.5);
+});
+
+test('a stopped zero is an estimate only and preserves missing token cells in both languages',()=>{
+ const {ui,get,ctx}=quotaView();
+ const q={rounds:[{id:'stop',status:'terminated',startAt:start,weeklyEstimate:{percent:0,stoppedZero:true},tokens:null}],
+  turnTotals:{count:7,known:6,incomplete:0,estimate:.57603346,settled:6,actual:.55083706}};
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  ui.render(q);
+  const cells=get('quota-history').children[0].children;
+  assert.equal(cells[3].textContent,'*0.00%');
+  assert.match(cells[3].title,lang==='en'?/stopped/i:/终止/);
+  assert.deepEqual([...cells.slice(5,8)].map(c=>c.textContent),['—','—','—']);
+  assert.match(get('quota-estimate-sum').textContent,/6\/7.*\*0\.58%/);
+  assert.match(get('quota-actual-sum').textContent,/6\/7.*0\.55%/);
+ }
 });
 
 test('weekly jumps use increments, mixed models, corrections, and renewal boundaries',()=>{
@@ -509,6 +873,34 @@ test('weekly jumps use increments, mixed models, corrections, and renewal bounda
 
 const counts=(input,output,cached)=>({input_tokens:input,output_tokens:output,cached_input_tokens:cached});
 const usageEvent=(at,type,payload)=>({timestamp:new Date(start+at).toISOString(),type,payload});
+
+test('an unsettled weekly tail keeps its partial badge after renewal and journal replay',()=>{
+ const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,r){records.push(r);}};
+ const f=setup({journal});
+ const sample=(at,n)=>{
+  f.tick(at);
+  f.ledger.observe('a',usageEvent(at,'token_usage_record',{thread_id:'a',turn_id:'one',turn_token_usage:counts(n,0,0)}));
+ };
+ f.point(week-6000,null,98);f.event(week-5000,'task_started');
+ sample(week-4000,100);f.point(week-3000,null,99);
+ sample(week-2000,300);f.event(week-1000,'task_complete');
+ const {ui,get,ctx}=quotaView();
+ function check(ledger){
+  const q=ledger.snapshot(undefined,'a');
+  for(const lang of ['zh-CN','en']){
+   ctx.CodexMonitorI18n.setLanguage(lang);
+   ui.render(q);
+   const cell=get('quota-history').children[0].children[3];
+   assert.equal(cell.textContent,'*1.00%');
+   assert.equal(cell.children[0].textContent,lang==='en'?'Partial':'部分');
+   assert.match(cell.title,lang==='en'?/Pending/:/待结算/);
+  }
+ }
+ check(f.ledger);
+ f.point(week+1000,null,0,{s:week*2,official:true});
+ check(f.ledger);
+ check(new QuotaLedger({now:()=>start+week+2000,since:start,journal}));
+});
 
 test('native per-turn snapshots are idempotent, isolated across threads and survive restart',()=>{
  const records=[],journal={restore(_now,read){records.forEach(read);},append(_at,record){records.push(record);}};

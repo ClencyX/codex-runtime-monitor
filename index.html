@@ -1,11 +1,24 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-i18n="Codex 运行监控">Codex 运行监控</title><script src="/i18n.js"></script><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script src="/activity-tree.js" defer></script><script src="/network-chart.js" defer></script><script src="/quota-ui.js" defer></script><script src="/panel-order.js" defer></script><script src="/settings-ui.js" defer></script><script src="/app.js" defer></script><script src="/update-ui.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-i18n="Codex 运行监控">Codex 运行监控</title><script src="/i18n.js"></script><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script src="/activity-tree.js" defer></script><script src="/network-chart.js" defer></script><script src="/quota-ui.js" defer></script><script src="/panel-order.js" defer></script><script src="/settings-ui.js" defer></script><script src="/session-picker.js" defer></script><script src="/app.js" defer></script><script src="/update-ui.js" defer></script></head>
 <body>
 <main>
  <header><div class="brand"><span class="logo" aria-hidden="true">C<span>·</span></span><div><h1 data-i18n="Codex 运行监控">Codex 运行监控</h1><p data-i18n="看见活动，及时发现等待">看见活动，及时发现等待</p></div></div><div class="header-actions"><span class="local" data-i18n="本机 · 只读">本机 · 只读</span><button type="button" id="order-finish" class="events-order" hidden data-i18n="完成排序">完成排序</button><button type="button" class="icon-button" id="settings-open" aria-haspopup="dialog" aria-controls="settings-dialog" aria-label="设置" data-i18n-aria-label="设置" title="设置" data-i18n-title="设置"><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9.5 3.6 10.2 2h3.6l.7 1.6.4 1.1 2 .9 1.2-.5 1.6-.6 1.9 3.2-1.2 1.5-.8.9.1 1.9-.1 1.9.8.9 1.2 1.5-1.9 3.2-1.6-.6-1.2-.5-2 .9-.4 1.1-.7 1.6h-3.6l-.7-1.6-.4-1.1-2-.9-1.2.5-1.6.6-1.9-3.2 1.2-1.5.8-.9L4.3 12l.1-1.9-.8-.9-1.2-1.5 1.9-3.2 1.6.6 1.2.5 2-.9Z"/><circle cx="12" cy="12" r="3.4"/></svg></button></div></header>
  <div id="offline" class="notice danger" hidden role="alert"></div>
- <section class="session panel"><label for="sessions" data-i18n="正在查看的会话">正在查看的会话</label><select id="sessions" aria-label="选择 Codex 会话" data-i18n-aria-label="选择 Codex 会话"><option data-i18n="正在查找会话…">正在查找会话…</option></select><div class="session-bottom"><label class="check"><input id="follow" type="checkbox" checked><span data-i18n="自动跟随最新会话">自动跟随最新会话</span></label><span id="session-id" class="mono"></span></div>
+ <section class="session panel">
+  <div class="session-heading">
+   <label id="session-caption" for="sessions" data-i18n="正在查看的会话">正在查看的会话</label>
+   <span id="session-running-count" role="status"></span>
+  </div>
+  <div class="session-picker" id="session-picker">
+   <button id="sessions" type="button" role="combobox" aria-controls="session-list" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="session-caption" aria-describedby="session-name session-state" disabled>
+    <span id="session-name" class="session-name" dir="auto">正在查找会话…</span>
+    <span id="session-state" class="session-state"></span>
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+   </button>
+   <div id="session-list" role="listbox" aria-label="选择 Codex 会话" data-i18n-aria-label="选择 Codex 会话" hidden></div>
+  </div>
+  <div class="session-bottom"><label class="check"><input id="follow" type="checkbox" checked><span data-i18n="自动跟随最新会话">自动跟随最新会话</span></label><span id="session-id" class="mono"></span></div>
   <div class="session-options"><label class="check"><input id="show-subtasks" type="checkbox" aria-describedby="subtask-count"><span data-i18n="显示子任务会话">显示子任务会话</span></label><span id="subtask-count" class="subtle"></span></div>
   <div class="session-options"><label class="check"><input id="show-internal" aria-describedby="internal-count" type="checkbox"><span data-i18n="显示内部审查会话">显示内部审查会话</span></label><span id="internal-count" class="subtle"></span></div>
  </section>

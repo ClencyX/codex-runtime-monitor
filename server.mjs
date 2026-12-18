@@ -86,7 +86,7 @@ function poll(){const before=performance.now();
  if(Date.now()-lastDiscovery>5000)discover();
  if(!state){const first=latestNormalSession();if(first)select(first.id);}
  quota.poll(sessions,selectedId).catch(()=>{});
- if(tail){tail.poll();const entry=sessions.find(x=>x.id===selectedId);if(entry)state.title=entry.title;
+ if(tail){tail.poll(quota.sessionBoundary(selectedId));const entry=sessions.find(x=>x.id===selectedId);if(entry)state.title=entry.title;
   tail.flushLogs();database();if(db){try{
    if(tail.logRevision!==dbRevision){lastDbId=0;dbRevision=tail.logRevision;}
    const starts=tail.logStates().map(turn=>turn.startedAt).filter(Number.isFinite);
@@ -100,6 +100,7 @@ function poll(){const before=performance.now();
 discover();poll();const timer=setInterval(poll,1000);
 const page=fs.readFileSync(path.join(root,'index.html'));
 const appJs=fs.readFileSync(path.join(root,'app.js'));
+const pickerJs=fs.readFileSync(path.join(root,'session-picker.js'));
 const activityTreeJs=fs.readFileSync(path.join(root,'activity-tree.js'));
 const networkChartJs=fs.readFileSync(path.join(root,'network-chart.js'));
 const quotaUiJs=fs.readFileSync(path.join(root,'quota-ui.js'));
@@ -166,7 +167,8 @@ const server=http.createServer((req,res)=>{
    subtaskSessionCount:sessions.filter(s=>s.isWorkAgent&&!s.isGuardianReview).length,
    sessions:choices.map(({id,title,mtime,isGuardianReview,isWorkAgent,parentId,agentName})=>({
     id,title:isWorkAgent&&!isGuardianReview?'子任务 '+(agentName||id.slice(0,8))+' · '+(entries.get(parentId)?.title||'父会话')+' ('+(parentId||'?')+')':title,
-    mtime,isGuardianReview,isWorkAgent,parentId})),state:currentTurn});return;
+    mtime,isGuardianReview,isWorkAgent,parentId,
+    status:id===selectedId?currentTurn.status:quota.sessionStatus(id)})),state:currentTurn});return;
  }
  if(req.method==='POST'&&url.pathname==='/api/quota/refresh'){
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='refresh-quota'){json(res,403,{error:'请求来源不允许'});return;}
@@ -177,7 +179,7 @@ const server=http.createServer((req,res)=>{
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='shutdown'){json(res,403,{error:'请求来源不允许'});return;}
   json(res,200,{ok:true});setTimeout(shutdown,100);return;
  }
- const asset=req.method==='GET'?({'/':[page,'text/html; charset=utf-8'],'/settings-ui.js':[settingsJs,'text/javascript; charset=utf-8'],'/app.js':[appJs,'text/javascript; charset=utf-8'],'/activity-tree.js':[activityTreeJs,'text/javascript; charset=utf-8'],'/network-chart.js':[networkChartJs,'text/javascript; charset=utf-8'],'/quota-ui.js':[quotaUiJs,'text/javascript; charset=utf-8'],'/panel-order.js':[panelOrderJs,'text/javascript; charset=utf-8'],'/theme.js':[themeJs,'text/javascript; charset=utf-8'],'/i18n.js':[i18nJs,'text/javascript; charset=utf-8'],'/style.css':[css,'text/css; charset=utf-8']})[url.pathname]:null;
+ const asset=req.method==='GET'?({'/':[page,'text/html; charset=utf-8'],'/settings-ui.js':[settingsJs,'text/javascript; charset=utf-8'],'/session-picker.js':[pickerJs,'text/javascript; charset=utf-8'],'/app.js':[appJs,'text/javascript; charset=utf-8'],'/activity-tree.js':[activityTreeJs,'text/javascript; charset=utf-8'],'/network-chart.js':[networkChartJs,'text/javascript; charset=utf-8'],'/quota-ui.js':[quotaUiJs,'text/javascript; charset=utf-8'],'/panel-order.js':[panelOrderJs,'text/javascript; charset=utf-8'],'/theme.js':[themeJs,'text/javascript; charset=utf-8'],'/i18n.js':[i18nJs,'text/javascript; charset=utf-8'],'/style.css':[css,'text/css; charset=utf-8']})[url.pathname]:null;
  if(asset){res.writeHead(200,{'Content-Type':asset[1],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(asset[0]);return;}
  res.writeHead(404);res.end();
 });

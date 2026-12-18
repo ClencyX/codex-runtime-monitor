@@ -18,7 +18,7 @@ function reading(s,percent,opts={}){
  const {status='available',source=a,account='example',created=1,plan=limits,coverage=0}=opts;
  return usagePoints({data_as_of:s==null?null:iso(s),threads:[{thread_id:source,weekly_limit_percent:percent,
   data_status:status,usage_source:'included_plan'}]},[{thread_id:source,descendant_thread_ids:[],created_at:iso(created)}],
-  account,plan,now(),()=>coverage)[0];
+  account,plan,opts.fetchedAt??now(),()=>coverage)[0];
 }
 const turn=(s,e)=>({source:a,key:a+':'+s,start:at(s),end:e==null?null:at(e),status:e==null?'running':'completed'});
 function usage(...points){
@@ -36,6 +36,163 @@ function log(l,source,id,s,e,amount,root=id,internal=false){
  if(amount!=null)l.observe(source,tokens(source,id,s+0.5,amount,root),internal);
  l.observe(source,event('task_complete',e,id),internal);
 }
+test('an interrupted turn with a zero sample keeps the known interval sum across pages',()=>{
+ const l=ledger();
+ log(l,a,'first',2,3,40);
+ l.observe(a,event('task_started',4,'stopped'));
+ l.observe(a,tokens(a,'stopped',4.5,0));
+ l.observe(a,event('turn_aborted',5,'stopped',{reason:'interrupted'}));
+ log(l,a,'last',6,7,60);
+ l.actual.update([reading(1,0),reading(8,.1)],now());
+ const snap=(offset=0,limit=10)=>l.snapshot(now(),a,{offset,limit});
+ const q=snap(),g=q.rounds[0].weeklyComparison;
+ assert.equal(q.rounds[1].status,'terminated');
+ assert.equal(q.rounds[1].weeklyEstimate.percent,0);
+ assert.equal(q.rounds[1].weeklyEstimate.stoppedZero,true);
+ assert.deepEqual(g.estimate,{percent:null,pending:false,subtotal:1,known:3,incomplete:0});
+ assert.equal(g.count,3);
+ assert.equal(g.actual,.1);
+ assert.equal(q.official.comparison,null);
+ assert.equal(q.turnTotals.known,3);
+ assert.equal(q.turnTotals.estimate,1);
+ assert.equal(q.turnTotals.settled,3);
+ assert.equal(q.turnTotals.actual,.1);
+ assert.deepEqual(snap(0,1).rounds[0].weeklyComparison,g);
+ assert.deepEqual(snap(2,1).roundPage.continuation,g);
+ // A late nonzero sample must restore the complete comparison, including its share.
+ l.observe(a,tokens(a,'stopped',4.75,100));
+ const updated=snap();
+ assert.equal(updated.rounds[1].weeklyEstimate.percent,.5);
+ assert.equal(updated.rounds[1].weeklyEstimate.stoppedZero,undefined);
+ assert.deepEqual(updated.rounds[0].weeklyComparison.estimate,{percent:1,pending:false});
+ assert.deepEqual(updated.official.comparison,{count:1,estimate:1,actual:.1});
+});
+
+test('an interrupted turn contributes zero to coverage but never supplies an independent comparison',()=>{
+ for(const sample of [null,0]){
+  const l=ledger();
+  log(l,a,'first',2,3,40);l.observe(a,event('task_started',4,'stopped'));
+  if(sample!==null)l.observe(a,tokens(a,'stopped',4.5,sample));
+  l.observe(a,event('turn_aborted',5,'stopped',{reason:'interrupted'}));
+  log(l,a,'last',6,7,60);l.actual=usage(reading(1,0),reading(8,.1));
+  const q=l.snapshot(now(),a);
+  assert.equal(q.turnTotals.known,3);
+  assert.equal(q.turnTotals.estimate,1);
+  assert.equal(q.official.comparison,null);
+  const g=q.rounds[0].weeklyComparison;
+  assert.deepEqual(g.estimate,{percent:null,pending:false,subtotal:1,known:3,incomplete:0});
+  assert.deepEqual(g.settledEstimate,{count:2,percent:1});
+  assert.deepEqual(l.snapshot(now(),a,{offset:2,limit:1}).roundPage.continuation,g);
+ }
+});
+
+test('late completion cannot undo an interruption or hide a later real token sample after replay',()=>{
+ const l=ledger(), saved=[];
+ l.journal={append(at,r){saved.push(r);}};
+ l.observe(a,event('task_started',2,'stopped'));
+ l.observe(a,event('turn_aborted',4,'stopped',{reason:'interrupted'}));
+ l.observe(a,event('task_complete',6,'stopped'));
+ l.observe(a,event('task_completed',7,'stopped'));
+ const cold=ledger();
+ for(const r of saved)cold.restore(r);
+ cold.restore({type:'task',source:a,turn:'stopped',start:at(2),end:at(6),status:'completed'});
+ for(const x of [l,cold]){
+  const q=x.snapshot(now(),a);
+  assert.equal(q.rounds[0].status,'terminated');assert.equal(q.rounds[0].endAt,at(4));
+  assert.equal(q.rounds[0].weeklyEstimate?.stoppedZero,true);
+  x.observe(a,tokens(a,'stopped',3,100));
+  const updated=x.snapshot(now(),a).rounds[0];
+  assert.equal(updated.status,'terminated');assert.equal(updated.weeklyEstimate.percent,1);
+  assert.ok(!updated.weeklyEstimate.stoppedZero);
+ }
+});
+
+test('failed completions have the same terminal status in the ledger as explicit failures',()=>{
+ for(const fields of [{status:'failed'},{status:'cancelled'},{status:'incomplete'},{error:'runtime'}]){
+  const l=ledger();
+  l.observe(a,event('task_started',2,'one'));
+  l.observe(a,event('task_completed',3,'one',fields));
+  const q=l.snapshot(now(),a);
+  assert.equal(q.rounds[0].status,'terminated');
+  assert.equal(q.turnTotals.known,0);
+ }
+});
+
+test('a stopped turn with no samples counts toward estimates while a later turn is still pending',()=>{
+ const l=ledger();
+ for(let i=0;i<5;i++)log(l,a,'done'+i,2+i*3,3+i*3,10);
+ l.observe(a,event('task_started',16,'stop'));
+ l.observe(a,event('turn_aborted',17,'stop',{reason:'interrupted'}));
+ log(l,a,'pending',120,125,10);
+ l.actual.update([reading(1,0),reading(30,.55)],now());
+ const page=(offset,limit)=>l.snapshot(now(),a,{offset,limit});
+ const q=page(0,7),[pending,stopped]=q.rounds;
+ assert.equal(pending.weeklyEstimate.pending,true);
+ assert.equal(stopped.tokens,null);
+ assert.equal(stopped.weeklyEstimate.percent,0);
+ assert.equal(stopped.weeklyEstimate.stoppedZero,true);
+ assert.deepEqual(q.turnTotals,{count:7,known:6,incomplete:0,estimate:1,settled:6,actual:.55});
+ assert.equal(q.official.table.known,6);
+ assert.deepEqual(page(0,1).turnTotals,q.turnTotals);
+ assert.deepEqual(page(6,1).turnTotals,q.turnTotals);
+ assert.equal(l.estimates.has(a+':stop'),false);
+});
+
+test('missing evidence, counter resets and worker usage cannot produce a stopped zero',()=>{
+ const l=ledger();
+ l.register({id:b,parentId:a});
+ const stopped=(id,s)=>{
+  l.observe(a,event('task_started',s,id));
+  l.observe(a,event('turn_aborted',s+2,id,{reason:'interrupted'}));
+ };
+ log(l,a,'completed',2,3,null);
+ l.observe(a,event('task_started',4,'failed'));
+ l.observe(a,event('turn_failed',5,'failed'));
+ stopped('workerParent',6);
+ log(l,b,'worker',6.5,7.5,10,'workerParent');
+ stopped('unknown',10);
+ l.saveTokens(l.tasks.get(a+':unknown'),null,'legacy',at(11));
+ stopped('reset',12);
+ l.observe(a,tokens(a,'reset',12.5,10));
+ l.observe(a,tokens(a,'reset',13,0));
+ stopped('pending',120);
+ l.observe(a,tokens(a,'pending',121,50));
+ const q=l.snapshot(now(),a);
+ const share=id=>q.rounds.find(r=>r.turnId===id).weeklyEstimate;
+ assert.ok(q.rounds.every(r=>!r.weeklyEstimate?.stoppedZero));
+ assert.equal(share('completed'),null);
+ assert.equal(share('failed'),null);
+ assert.equal(share('unknown'),null);
+ assert.equal(share('workerParent').workers,1);
+ assert.equal(share('pending').pending,true);
+});
+
+test('posting checks use only settled shares across pages and never change complete comparisons',()=>{
+ const l=ledger();
+ log(l,a,'one',2,3,30);
+ log(l,a,'two',4,5,50);
+ log(l,a,'three',6,7,20);
+ l.actual.update([reading(1,0),reading(8,.1)],now());
+ const page=offset=>l.snapshot(now(),a,{offset,limit:1});
+ assert.equal(page(0).official.comparison.estimate,1);
+ const one=l.estimates.get(a+':one'),two=l.estimates.get(a+':two');
+ one.partial=true;
+ two.pending=true;
+ const q=page(0),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual(g.settledEstimate,{count:1,percent:.2});
+ assert.equal(g.estimate.percent,null);
+ assert.equal(q.official.comparison,null);
+ assert.equal(q.turnTotals.incomplete,2);
+ assert.equal(q.turnTotals.estimate,1);
+ assert.equal(q.turnTotals.actual,.1);
+ assert.deepEqual(page(2).roundPage.continuation,g);
+ one.partial=false;
+ assert.deepEqual(page(2).roundPage.continuation.settledEstimate,{count:2,percent:.5});
+ l.estimates.get(a+':three').pending=true;
+ one.pending=true;
+ assert.equal(page(0).rounds[0].weeklyComparison.settledEstimate,undefined);
+});
+
 test('fork history, including old journal copies, cannot consume or block the account step',()=>{
  const l=ledger();
  log(l,a,'old',2,3,10);log(l,a,'main',5,25,20);
@@ -123,6 +280,324 @@ test('an initial clipped slice stays separate from the next completed group',()=
 // Fixture times denote the effective end. The official cutoff is later.
 const delay=45*60, width=168*3600;
 const partial=(s,n,opts={})=>reading(s+delay,n,{status:'partial',created:-width-100,...opts});
+for(const batch of [reading,partial]){
+ const kind=batch===reading?'complete':'partial';
+ test(kind+' usage keeps an earlier correction across missing batches, pagination and verified cache replay',()=>{
+  const l=ledger();
+  log(l,a,'one',5,10,20);log(l,a,'two',12,16,30);log(l,a,'three',25,30,50);
+  l.actual=usage(batch(20,2.5),batch(35,3.1),batch(40,4.1));
+  l.actual.complete.add(a);
+  const current=()=>l.snapshot(now(),a,{limit:1});
+  const corrected=current().rounds[0].weeklyComparison;
+  assert.deepEqual([corrected.direction,corrected.count,corrected.actual],['updated',3,4.1]);
+  l.actual.update([batch(45,null,{status:'unavailable'})],now());
+  assert.equal(current().turnTotals.settled,0);
+  const check=()=>{
+   const q=current();
+   assert.deepEqual([q.official.percent,q.turnTotals.settled,q.turnTotals.actual],[4.1,3,4.1]);
+   assert.equal(q.official.table.actual,4.1);
+   assert.deepEqual(q.rounds[0].weeklyComparison,corrected);
+   assert.deepEqual(q.official.intervals,[]);
+   assert.equal(q.official.comparison,null);
+   for(const offset of [1,2]){
+    const older=l.snapshot(now(),a,{offset,limit:1});
+    assert.deepEqual(older.turnTotals,q.turnTotals);
+    assert.deepEqual(older.roundPage.continuation,corrected);
+    assert.equal(older.rounds[0].weeklyActual.percent,null);
+   }
+  };
+  l.actual.update([batch(50,4.1)],now());check();
+  l.actual.update([batch(55,4.1)],now());check();
+  const history=l.actual.history.get(a);
+  assert.deepEqual(history.map(p=>p.percent),[2.5,3.1,4.1,null,4.1,4.1]);
+  l.actual=new ActualUsage(true);
+  l.actual.complete.add(a);
+  for(const p of history)l.actual.add(p,now(),false);
+  l.actual.failed(new Map([[a,history.at(-1).scope]]),now());check();
+  l.actual.failed(new Map([[a,'other']]),now());
+  assert.equal(current().turnTotals.settled,0);
+ });
+
+ test(kind+' usage waits for the first charge and combines the first turns with or without an opening zero',()=>{
+  for(const baseline of [true,false]){
+   const l=ledger();
+   log(l,a,'one',5,10,50);log(l,a,'two',25,30,50);
+   l.actual=usage(...(baseline?[batch(3,0)]:[]),batch(15,0));
+   l.actual.complete.add(a);
+   const view=()=>l.snapshot(now(),a);
+   const flat=view();
+   assert.equal(flat.rounds[1].weeklyActual.percent,null);
+   if(batch===partial && !baseline){
+    assert.equal(flat.rounds[1].weeklyComparison.direction,'initial');
+    assert.equal(flat.rounds[1].weeklyComparison.actual,0);
+   }else{
+    assert.equal(flat.rounds[1].weeklyActual.status,'pending');
+    assert.equal(flat.turnTotals.settled,0);
+   }
+   assert.equal(flat.official.comparison,null);
+   l.actual.update([batch(20,0),batch(40,1)],now());
+   const q=view(),[second,first]=q.rounds;
+   assert.deepEqual(q.rounds.map(t=>t.weeklyEstimate.percent),[.5,.5]);
+   assert.equal(first.weeklyComparison.anchorId,second.id);
+   const g=second.weeklyComparison;
+   assert.deepEqual([g.direction,g.count,g.actual],['updated',2,1]);
+   assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,1]);
+   assert.deepEqual(q.rounds.map(t=>t.weeklyActual.percent),[null,null]);
+   assert.equal(q.official.comparison,null);
+   assert.deepEqual(view().rounds,q.rounds);
+  }
+ });
+}
+
+test('a new week with a cleared or continuous balance cannot replace or double a previous correction',()=>{
+ const batch=(s,value,cycle)=>reading(s,value,{fetchedAt:at(s),
+  plan:{...limits,primary:{...limits.primary,resetsAt:at(cycle)/1000}}});
+ for(const opening of [0,4.1]){
+  const l=ledger();
+  log(l,a,'one',5,10,20);log(l,a,'two',12,16,30);log(l,a,'three',25,30,50);
+  log(l,a,'new',80,85,100);
+  l.actual=usage(batch(20,2.5,60),batch(35,3.1,60),batch(40,4.1,60),
+   batch(70,opening,60+width),batch(90,opening+.5,60+width),batch(100,opening+.7,60+width));
+  l.actual.complete.add(a);
+  for(const offset of [0,1,3]){
+   const q=l.snapshot(now(),a,{offset,limit:1});
+   assert.equal(q.turnTotals.settled,4);
+   assert.ok(Math.abs(q.turnTotals.actual-4.8)<1e-9);
+   if(!opening && !offset)assert.equal(q.rounds[0].weeklyComparison.actual,.7);
+   assert.equal(q.official.comparison,null);
+  }
+ }
+});
+
+for(const batch of [reading,partial]){
+ const kind=batch===reading?'lifetime':'partial';
+ test(kind+' totals after a gap recheck the same whole group without a cross-gap difference',()=>{
+  for(const value of batch===reading?[5.1]:[3.1,5.1]){
+   const l=ledger();
+   log(l,a,'one',5,10,20);log(l,a,'two',12,16,30);log(l,a,'three',25,30,50);
+   l.actual=usage(batch(20,2.5),batch(35,3.1),batch(40,4.1),batch(45,null,{status:'unavailable'}),
+     batch(50,value),batch(55,value));
+   l.actual.complete.add(a);
+   const q=l.snapshot(now(),a);
+   assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[3,value]);
+   const owner=q.rounds[0].weeklyComparison;
+   assert.deepEqual([owner.count,owner.lastAt,owner.actual],[3,batch(55,value).asOf,value]);
+   assert.equal(q.official.comparison,null);
+   assert.deepEqual(l.snapshot(now(),a,{offset:2,limit:1}).roundPage.continuation,owner);
+   assert.deepEqual(l.actual.history.get(a).map(p=>p.percent),[2.5,3.1,4.1,null,value,value]);
+  }
+ });
+
+ test(kind+' a resumed zero keeps the first turn among the possible recipients of a late posting',()=>{
+  const l=ledger();
+  log(l,a,'one',5,10,50);log(l,a,'two',25,30,50);
+  l.actual=usage(batch(3,0),batch(15,0),batch(16,null,{status:'unavailable'}),batch(20,0),batch(40,1));
+  l.actual.complete.add(a);
+  const q=l.snapshot(now(),a);
+  assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,1]);
+  assert.equal(q.rounds[0].weeklyComparison.count,2);
+  assert.equal(q.official.comparison,null);
+  assert.ok(q.rounds.every(r=>r.weeklyActual.percent===null));
+ });
+}
+
+test('a gap before the first observed zero still leaves earlier work in contention',()=>{
+ for(const batch of [reading,partial])for(const complete of [true,false])for(const gap of [true,false]){
+  const l=ledger();log(l,a,'one',5,10,50);log(l,a,'two',25,30,50);
+  const start=gap?[batch(3,0),batch(12,null,{status:'unavailable'})]:[];
+  l.actual=usage(...start,batch(15,0),batch(20,0),batch(40,1));
+  if(complete)l.actual.complete.add(a);
+  const q=l.snapshot(now(),a);
+  assert.equal(q.turnTotals.settled,2);
+  assert.equal(q.turnTotals.actual,1);
+  assert.equal(q.rounds[0].weeklyComparison.count,2);
+  assert.equal(q.official.comparison,null);
+  assert.equal(l.actual.history.get(a).length,start.length+3);
+ }
+});
+
+// Keep these two-turn cases small enough to exercise replay and paging on
+// every run. Check both the individual rows and the independently summed
+// header so a stale continuation cannot pass just by matching its owner.
+test('groups, estimates and continuation pages agree across gaps, first charges and exits',()=>{
+ const close=(x,y)=>Math.abs(x-y)<1e-8;
+ function inspect(batch,points,complete=false){
+  const l=ledger();
+  for(const [id,start,end] of points)log(l,a,id,start,end,id==='one'?25:75);
+  l.actual=usage(...batch);
+  if(complete)l.actual.complete.add(a);
+  const q=l.snapshot(now(),a), totals=q.turnTotals;
+  const groups=q.rounds.map(r=>r.weeklyComparison).filter(g=>g?.count);
+  const known=q.rounds.filter(r=>r.weeklyEstimate?.percent!=null);
+  assert.equal(totals.known,known.length);
+  assert.ok(close(totals.estimate??0,known.reduce((sum,r)=>sum+r.weeklyEstimate.percent,0)));
+  assert.equal(totals.settled,groups.reduce((sum,g)=>sum+g.count,0));
+  assert.ok(close(totals.actual??0,groups.reduce((sum,g)=>sum+g.actual,0)));
+  for(const g of groups){
+   const members=q.rounds.filter(r=>r.weeklyComparison?.anchorId===g.anchorId);
+   assert.equal(members.length,g.count);
+   assert.equal(members[0].id,g.anchorId);
+   assert.ok(g.actual>=0&&Number.isFinite(g.actual));
+   if(g.direction==='updated')assert.ok(members.every(r=>r.weeklyActual.percent===null));
+  }
+  for(const offset of [0,1]){
+   const page=l.snapshot(now(),a,{offset,limit:1});
+   assert.deepEqual(page.turnTotals,totals);
+   assert.deepEqual(page.official,q.official);
+   assert.deepEqual(page.rounds[0],q.rounds[offset]);
+   assert.deepEqual(page.roundPage.continuation,offset && groups[0]?.count===2?groups[0]:undefined);
+  }
+  return q;
+ }
+ for(const batch of [reading,partial])for(const complete of [false,true]){
+  const gap=s=>batch(s,null,{status:'unavailable'});
+  for(const before of [.4,1.2,4.1,9])for(const after of [.3,2.4,5,10.1]){
+   for(let repeats=1;repeats<=4;repeats++)for(let gaps=1;gaps<=3;gaps++){
+    const series=[batch(3,0),batch(13,before/2),batch(14,before)];
+    for(let i=0;i<gaps;i++)series.push(gap(15+2*i),batch(16+2*i,after));
+    for(let i=1;i<repeats;i++)series.push(batch(25+i,after));
+    const q=inspect(series,[['one',5,8],['two',10,12]],complete);
+    if(repeats>=2 && (batch===partial || after>before))assert.ok(close(q.turnTotals.actual,after));
+    if(batch===reading && after<before)assert.equal(q.official.revised,true);
+   }
+  }
+  // Every combination of six missing/zero cutoffs between the two turns.
+  for(let mask=0;mask<64;mask++){
+   const series=[batch(3,0)];
+   for(let i=0;i<6;i++)series.push((mask & (1<<i))?gap(10+2*i):batch(10+2*i,0));
+   series.push(batch(22,0),batch(40,1));
+   const q=inspect(series,[['one',5,8],['two',25,30]],complete);
+   assert.equal(q.rounds[0].weeklyComparison.count,2);
+   assert.equal(q.turnTotals.actual,1);
+   assert.equal(q.official.comparison,null);
+  }
+ }
+ for(const first of [.1,1.6,3.3])for(const prior of [3.5,4.1,5.1]){
+  for(const cut of [3.2,4.1,4.9])for(const last of [2.9,3,4.1,6])for(const gap of [false,true]){
+   const series=[partial(20,first),partial(30,prior)];
+   if(gap)series.push(partial(33,null,{status:'unavailable'}));
+   series.push(partial(40,cut),partial(50,last));
+   const q=inspect(series,[['one',35-width,55-width],['two',10,12]]);
+   if(gap || cut>prior || last>cut)assert.equal(q.turnTotals.actual,null);
+   else{
+    assert.equal(q.turnTotals.actual,prior);
+    assert.equal(q.official.rolling.historyAt,at(30+delay));
+   }
+  }
+ }
+});
+
+test('a single resumed reading is labelled until a repeated total survives multiple gaps',()=>{
+ for(const batch of [reading,partial]){
+  const l=ledger();
+  log(l,a,'one',5,10,20);log(l,a,'two',12,16,30);log(l,a,'three',25,30,50);
+  l.actual=usage(batch(20,2.5),batch(35,3.1),batch(40,4.1));
+  l.actual.complete.add(a);
+  for(const s of [45,55]){
+   l.actual.update([batch(s,null,{status:'unavailable'})],now());
+   l.actual.update([batch(s+2,5.1)],now());
+   for(const offset of [0,2]){
+    const q=l.snapshot(now(),a,{limit:1,offset});
+    assert.equal(q.official.priorAt,batch(40,4.1).asOf);
+    assert.equal(q.official.comparison,null);
+    assert.equal(q.turnTotals.actual,4.1);
+   }
+  }
+  l.actual.update([batch(60,5.1)],now());
+  const q=l.snapshot(now(),a);
+  assert.equal(q.official.priorAt,undefined);
+  assert.equal(q.turnTotals.actual,5.1);
+  assert.equal(q.rounds[0].weeklyComparison.count,3);
+ }
+});
+
+test('an interrupted exit or a rise hidden by a later decline cannot confirm a past merge',()=>{
+ for(const tail of [[null,5.1],[null,3.5],[5.1,3.5],[3.5,3.7]]){
+  const l=ledger();
+  log(l,a,'edge',35-width,55-width,30);log(l,a,'inside',10,12,50);
+  l.actual=usage(partial(20,2.5),partial(30,4.1),
+   ...tail.map((v,i)=>partial(40+5*i,v,v==null?{status:'unavailable'}:{})));
+  const q=l.snapshot(now(),a);
+  assert.equal(q.official.reference?.actual,tail.at(-1));
+  assert.equal(q.turnTotals.settled,0);
+  assert.equal(q.official.rolling?.historyAt,undefined);
+ }
+});
+
+test('an earlier merged correction cannot evade a conflicting rise during an exit',()=>{
+ for(const first of [2.5,4.1]){
+  const l=ledger();
+  log(l,a,'edge',35-width,55-width,30);log(l,a,'inside',10,12,50);
+  l.actual=usage(partial(20,first),partial(30,4.1),partial(40,5.1));
+  const q=l.snapshot(now(),a);
+  assert.equal(q.official.reference?.actual,5.1);
+  assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[0,null]);
+  assert.equal(q.official.comparison,null);
+  assert.equal(q.official.rolling?.historyAt,undefined);
+  assert.ok(q.rounds.every(r=>!r.weeklyComparison));
+ }
+});
+
+test('a merged correction retained through a clean decline names its historical cutoff',()=>{
+ const l=ledger();
+ log(l,a,'edge',35-width,55-width,30);log(l,a,'inside',10,12,50);
+ l.actual=usage(partial(20,2.5),partial(30,4.1),partial(40,3.5));
+ const q=l.snapshot(now(),a);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,4.1]);
+ assert.equal(q.official.rolling.historyAt,at(30+delay));
+ assert.equal(q.rounds[0].weeklyComparison.historical,true);
+ assert.equal(q.official.windowSummary.actual,3.5);
+});
+
+test('a shifted renewal or an interrupted last reading cannot release the old pending estimate',()=>{
+ for(const kind of ['drift','gap']){
+  const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true});
+  const point=(s,used,resetAt=at(3700))=>l.addPoint('weekly',{at:at(s),origin:'official',available:used!==null,used,resetAt});
+  point(3240,98);point(3420,99);
+  l.observe(a,event('task_started',3300,'one'));l.observe(a,tokens(a,'one',3360,100));
+  const drift=kind==='drift';
+  if(drift)point(3470,99,at(3800));
+  l.observe(a,tokens(a,'one',drift?3750:3480,300));
+  l.observe(a,event('task_complete',drift?3760:3490,'one'));
+  const old={fetchedAt:at(drift?3790:3600),plan:{...limits,primary:{...limits.primary,resetsAt:at(drift?3800:3700)/1000}}};
+  l.actual=usage(reading(3250,0,old),reading(drift?3780:3540,.8,old));
+  function check(s){
+   const q=l.snapshot(at(s),a);
+   assert.equal(q.rounds[0].weeklyEstimate.pending,true,kind);
+   assert.equal(q.turnTotals.incomplete,1);
+   assert.equal(q.official.comparison,null);
+   assert.equal(q.turnTotals.actual,.8);
+  }
+  check(drift?3790:3600);
+  if(!drift)point(3680,null,null);
+  point(4210,0,at(3800+width));check(4220);
+ }
+});
+
+test('a weekly reset preserves the unsettled part of an estimate without charging the next cycle',()=>{
+ const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true});
+ const point=(s,used,resetAt=at(4100))=>l.addPoint('weekly',{at:at(s),origin:'official',available:true,used,resetAt});
+ point(3240,98);point(3420,99);
+ l.observe(a,event('task_started',3300,'one'));
+ l.observe(a,tokens(a,'one',3360,100));
+ l.observe(a,tokens(a,'one',3480,300));
+ l.observe(a,event('task_complete',3490,'one'));
+ const old={plan:{...limits,primary:{...limits.primary,resetsAt:at(4100)/1000}}};
+ l.actual=usage(reading(3250,0,old),reading(3540,.8,old));
+ function check(s){
+  const q=l.snapshot(at(s),a);
+  assert.deepEqual(q.rounds[0].weeklyEstimate,{percent:1,pending:true,partial:false});
+  assert.equal(q.turnTotals.incomplete,1);
+  assert.equal(q.turnTotals.actual,.8);
+  assert.equal(q.official.comparison,null);
+ }
+ check(4000);
+ point(4110,0,at(4100+width));check(4120);
+ log(l,b,'next',4150,4160,100);
+ point(4200,1,at(4100+width));check(4250);
+ assert.deepEqual(l.snapshot(at(4250),b).rounds[0].weeklyEstimate,{percent:1,pending:false,partial:false});
+});
+
 test('first numeric partial stands alone after missing batches, then shares its boundary with forward usage',()=>{
  const l=ledger();
  log(l,a,'previous',5-width,10-width,1);
@@ -198,8 +673,136 @@ test('initial attribution yields to a later reverse difference without assigning
  l.actual.update([partial(30,0.6)],now());
  const q=view();assert.equal(q.official.rolling.initial,undefined);
  assert.equal(q.rounds[1].weeklyComparison.direction,'reverse');
- assert.equal(q.official.reference.count,1);assert.equal(q.official.reference.actual,0.6);
+ assert.equal(q.official.reference,undefined);
+ assert.equal(q.official.windowSummary.count,1);assert.equal(q.official.windowSummary.actual,0.6);
+ assert.equal(q.rounds[0].weeklyComparison.basis,'window');
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,0.9]);
+ assert.equal(q.official.comparison,null);
 });
+test('the remaining window stays distinct from estimates, cache pages and later corrections',()=>{
+ const l=ledger();
+ log(l,a,'old',10-width,15-width,1);
+ log(l,a,'one',-90,-80,1);log(l,a,'two',-40,-30,null);
+ l.actual=usage(partial(5,.553),partial(30,.496),partial(40,.496));
+ const view=(offset=0)=>l.snapshot(now(),a,{limit:1,offset});
+ const q=view(),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual([g.direction,g.basis,g.count,g.actual,g.lastAt],['updated','window',2,.496,at(40+delay)]);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual,q.official.table.actual],[3,.553,.496]);
+ assert.equal(q.official.comparison,null);assert.equal(q.official.reference,undefined);
+ assert.equal(view(1).rounds[0].weeklyActual.percent,null);assert.deepEqual(view(1).roundPage.continuation,g);
+ assert.equal(view(2).rounds[0].weeklyComparison.direction,'reverse');
+ assert.equal(l.actual.history.get(a).length,3);
+ l.actual.update([partial(45,.526)],now());
+ const next=view();
+ assert.equal(next.rounds[0].weeklyComparison.direction,'updated');
+ assert.equal(next.rounds[0].weeklyComparison.actual,.526);
+ assert.ok(Math.abs(next.turnTotals.actual-.583)<1e-10);
+ assert.equal(next.official.comparison,null);assert.equal(next.official.rolling.window,undefined);
+});
+
+function crossedLedger(kind){
+ const l=ledger();
+ log(l,a,'old',10-width,15-width,1);
+ log(l,a,'edge',35-width,55-width,1);
+ if(kind!=='only')log(l,a,'inside',-90,-80,1);
+ if(kind==='new')log(l,a,'new',32,36,1);
+ const history=[partial(5,.9),partial(30,.6)];
+ if(kind==='gap')history.push(partial(32,null,{status:'unavailable'}));
+ if(kind==='revision')history.push(partial(30,.61));
+ if(kind==='reset')for(const p of history)p.cycle=at(32+delay);
+ history.push(partial(40,kind==='rise'?.62:.52),partial(50,.48));
+ if(kind==='reset')for(const p of history.slice(2))p.cycle=at(32+delay+width);
+ l.actual=usage(...history);
+ return l;
+}
+
+test('left-edge cuts preserve the last whole sum once, until the next clean exit',()=>{
+ const l=crossedLedger(),view=(offset=0,ready=true)=>l.snapshot(now(),a,{limit:1,offset},ready);
+ const q=view(),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual([g.basis,g.historical,g.count,g.actual,g.lastAt],['window',true,2,.6,at(30+delay)]);
+ assert.equal(q.official.rolling.historyAt,g.lastAt);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[3,.9]);
+ assert.deepEqual([q.official.windowSummary.actual,q.official.windowSummary.excluded,q.official.table.actual],[.48,1,null]);
+ assert.equal(q.official.comparison,null);
+ assert.deepEqual(view(1).roundPage.continuation,g);
+ assert.equal(view(2).rounds[0].weeklyComparison.direction,'reverse');
+ assert.equal(view(0,false).turnTotals.settled,1);
+ assert.deepEqual(view().turnTotals,q.turnTotals);
+ l.actual.update([partial(60,.42)],now());
+ const next=view();
+ assert.equal(next.official.rolling.historyAt,undefined);
+ assert.equal(next.rounds[0].weeklyComparison.actual,.42);
+ assert.equal(next.turnTotals.settled,3);
+ assert.ok(Math.abs(next.turnTotals.actual-.9)<1e-9);
+});
+
+test('a cut through the sole remaining turn still leaves its earlier whole amount intact',()=>{
+ const q=crossedLedger('only').snapshot(now(),a);
+ assert.equal(q.official.windowSummary.count,0);
+ assert.equal(q.rounds[0].weeklyComparison.historical,true);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,.9]);
+});
+
+test('history does not carry past a rise, new work, gap, revision or reset',()=>{
+ for(const kind of ['rise','new','gap','revision','reset']){
+  const q=crossedLedger(kind).snapshot(now(),a);
+  assert.equal(q.official.rolling?.historyAt,undefined,kind);
+  assert.ok(!q.rounds.some(r=>r.weeklyComparison?.historical),kind);
+ }
+});
+
+test('a prior window cannot replace a forward assignment or include an archived turn',()=>{
+ const l=crossedLedger();
+ log(l,a,'arrived',31,32,1);
+ l.actual=usage(partial(5,.9),partial(30,.6),partial(33,.8),partial(34,.8),partial(40,.7));
+ const q=l.snapshot(now(),a);
+ assert.equal(q.rounds[0].weeklyComparison.direction,'forward');
+ assert.equal(q.official.rolling.historyAt,undefined);
+ assert.equal(q.turnTotals.settled,2);
+ const other=crossedLedger();
+ log(other,a,'aged',31-width,32-width,1);
+ assert.equal(other.snapshot(now(),a).turnTotals.settled,4);
+ const later=other.snapshot(at(86400+33),a);
+ assert.equal(later.turnTotals.count,2);
+ assert.equal(later.turnTotals.settled,0);
+ assert.equal(later.official.rolling?.historyAt,undefined);
+ assert.equal(later.official.reference.actual,.48);
+});
+
+test('a window containing a forward assignment never adds that amount twice',()=>{
+ const l=ledger();
+ log(l,a,'old',10-width,15-width,1);log(l,a,'one',-90,-80,1);log(l,a,'new',32,36,1);
+ l.actual=usage(partial(5,.9),partial(30,.6),partial(40,.7),partial(45,.7));
+ const q=l.snapshot(now(),a);
+ assert.equal(q.official.windowSummary.actual,.7);
+ assert.equal(q.official.rolling.window,undefined);
+ assert.equal(q.rounds[0].weeklyComparison.direction,'forward');
+ assert.equal(q.rounds[2].weeklyComparison.direction,'reverse');
+ assert.ok(Math.abs(q.turnTotals.actual-.4)<1e-10);
+ assert.equal(q.turnTotals.settled,2);
+});
+
+test('window inference cannot bypass missing history, disputed totals, zero, clipping or unlinked work',()=>{
+ for(const kind of ['gap','revision','flat-zero','unknown','coverage','truncated','unlinked','cut','decrease','account']){
+  const l=ledger();
+  log(l,a,'old',10-width,15-width,1);log(l,a,'one',-90,-80,1);
+  if(kind==='unlinked'){l.register({id:b,parentId:a});log(l,b,'worker',3,4,1,'other');}
+  if(kind==='unknown')l.tasks.get(a+':one').status='unknown';
+  if(kind==='cut')log(l,a,'unfinished',22,42,1);
+  const p=partial(5,.9), m=partial(30,kind==='flat-zero'?0:.6);
+  const e=partial(40,kind==='decrease'?.5:m.percent,kind==='account'?{account:'other'}:{});
+  if(kind==='coverage')e.coveredFrom=at(-10);
+  const history=[p,m];
+  if(kind==='gap')history.push(partial(35,null,{status:'unavailable'}));
+  if(kind==='revision')history.push(partial(30,.61));
+  l.actual=usage(...history,e);
+  if(kind==='truncated')l.actual.truncatedAt=at(-40);
+  const q=l.snapshot(now(),a);
+  assert.equal(q.official.rolling?.window,undefined,kind);
+  assert.ok(!q.rounds.some(r=>r.weeklyComparison?.basis==='window'),kind);
+ }
+});
+
 test('forward changes select the new turns, preserve raw totals and never count as exact',()=>{
  const l=ledger();
  log(l,a,'one',10,15,40);log(l,a,'two',20,25,60);
@@ -220,13 +823,17 @@ test('forward changes select the new turns, preserve raw totals and never count 
  assert.equal(g.firstAt,at(5+delay));assert.equal(g.lastAt,at(30+delay));
  assert.equal(l.snapshot(now(),b).official.rolling,undefined);
 });
-test('reverse changes land on old turns across pages, leaving the current reference intact',()=>{
+test('reverse changes and the disjoint remaining window count once across pages and cached replay',()=>{
  const l=ledger();
  log(l,a,'one',10-width,15-width,40);log(l,a,'two',20-width,25-width,60);
  log(l,a,'three',31-width,39-width,20);log(l,a,'kept',-100,-80,100);
  l.actual=usage(partial(5,3),partial(30,2.75),partial(40,2.25));
  const get=offset=>l.snapshot(now(),a,{limit:1,offset});
- assert.equal(get(0).official.reference.count,1);assert.equal(get(0).official.reference.actual,2.25);
+ assert.equal(get(0).official.reference,undefined);
+ assert.equal(get(0).official.windowSummary.count,1);assert.equal(get(0).official.windowSummary.actual,2.25);
+ const current=get(0).rounds[0].weeklyComparison;
+ assert.equal(current.basis,'window');assert.equal(current.actual,2.25);
+ assert.equal(get(0).rounds[0].weeklyActual.percent,null);
  const single=get(1).rounds[0].weeklyComparison;
  assert.equal(single.count,1);assert.equal(single.actual,0.5);assert.equal(single.direction,'reverse');
  const group=get(2).rounds[0].weeklyComparison;
@@ -240,11 +847,11 @@ test('reverse changes land on old turns across pages, leaving the current refere
  l.actual.failed(cacheScopes([{thread_id:a,created_at:new Date(cached.createdAt).toISOString()}],'example'),now());
  assert.equal(get(0).official.stale,true);
  assert.deepEqual([0,1,2,3].map(i=>get(i).rounds),pages);
- assert.equal(get(0).official.table.settled,0);
- assert.equal(get(0).official.table.actual,null);
+ assert.equal(get(0).official.table.settled,1);
+ assert.equal(get(0).official.table.actual,2.25);
  assert.equal(get(0).official.table.count,1);
   const full=get(0).turnTotals;
-  assert.deepEqual([full.count,full.settled,full.actual],[4,3,0.75]);
+  assert.deepEqual([full.count,full.settled,full.actual],[4,4,3]);
   assert.deepEqual(get(3).turnTotals,full);
  assert.equal(get(0).official.rolling.reverse,2);
 });
@@ -387,15 +994,131 @@ test('a reference needs a usable reading and never replaces an exact settlement'
  l.actual.update([partial(35,1,{created:1})],now());
  assert.equal(view(),undefined);
 });
-test('a historical lifetime total stays out of the actual bill and must fit the lookback',()=>{
+test('a covered historical total is assigned only to the session and must fit the lookback',()=>{
  const l=ledger();log(l,a,'history',-300,-100,12);
  l.actual=usage(reading(25,2.78,{created:-500}));
  const q=l.snapshot(now(),a);
  assert.equal(q.official.reference.kind,'historical');assert.equal(q.official.reference.actual,2.78);
+ assert.equal(q.official.reference.assigned,true);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[1,2.78]);
+ assert.deepEqual([q.official.table.settled,q.official.table.actual],[0,null]);
  assert.equal(q.official.reference.toAt,at(25));assert.equal(q.official.reference.delayMinutes,undefined);
  assert.equal(q.rounds[0].weeklyActual.percent,null);assert.equal(q.official.comparison,null);
  l.actual=usage(reading(25,2.78,{created:-170*3600}));
- assert.equal(l.snapshot(now(),a).official.reference,undefined);
+ const outside=l.snapshot(now(),a);
+ assert.equal(outside.official.reference,undefined);
+ assert.deepEqual([outside.turnTotals.settled,outside.turnTotals.actual],[0,null]);
+});
+test('past usage from a previous cycle counts once across pages, verified cache and later activity',()=>{
+ const l=ledger(), opts={created:-800};
+ for(let i=0;i<5;i++)log(l,a,'old'+i,-600+i*100,-590+i*100,i===2?null:10);
+ const view=offset=>l.snapshot(now(),a,{limit:1,offset});
+ const prior=view(0);
+ const gap=reading(-10,1.274,opts),first=reading(25,1.274,opts);
+ assert.equal(gap.cycle,null);
+ l.actual=usage(gap,first,reading(35,1.274,{...opts,coverage:at(-100)}));
+ const verify=()=>{
+  for(const i of [0,2,4]){
+   const q=view(i), row=q.rounds[0];
+   assert.equal(q.official.historical,true);assert.equal(q.official.reference.kind,'historical');
+   assert.equal(q.official.reference.assigned,true);
+   assert.deepEqual([q.turnTotals.count,q.turnTotals.settled,q.turnTotals.actual],[5,5,1.274]);
+   assert.equal(row.referenceAnchor,q.official.reference.anchorId);
+   assert.equal(row.weeklyComparison,undefined);assert.equal(row.weeklyActual.percent,null);
+   assert.equal(q.official.comparison,null);assert.deepEqual(q.official.intervals,[]);
+   assert.equal(q.official.rolling,undefined);assert.equal(q.official.table.actual,null);
+   assert.deepEqual(q.windows,prior.windows);
+   assert.equal(q.turnTotals.estimate,prior.turnTotals.estimate);
+  }
+ };
+ verify();
+ l.actual.failed(new Map([[a,first.scope]]),now());verify();
+ assert.equal(view(0).official.stale,true);assert.equal(l.actual.history.get(a).length,3);
+ l.actual.failed(null,now());assert.equal(view(0).turnTotals.settled,0);
+ // Once work resumes, use the new within-cycle difference, never the
+ // lifetime amount as a charge to the new week.
+ log(l,a,'current',40,50,20);
+ l.actual.update([reading(60,1.474,opts)],now());
+ const q=view(0);
+ assert.equal(q.official.historical,false);assert.equal(q.official.reference,undefined);
+ assert.deepEqual([q.turnTotals.count,q.turnTotals.settled],[6,1]);
+ assert.ok(Math.abs(q.turnTotals.actual-.2)<1e-10);
+ assert.ok(Math.abs(q.rounds[0].weeklyActual.percent-.2)<1e-10);
+});
+test('repeated identical past totals stay assigned across more than 128 distinct cutoffs',()=>{
+ const l=ledger();
+ log(l,a,'old',-300,-100,12);
+ const points=Array.from({length:129},(_,i)=>reading(i+1,1.274,{created:-500,coverage:i?at(-50):0}));
+ l.actual=usage(...points.slice(0,128));
+ assert.equal(l.snapshot(now(),a).official.reference.assigned,true);
+ l.actual.update([points[128]],now());
+ const q=l.snapshot(now(),a);
+ assert.equal(l.actual.readings(a).length,129);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[1,1.274]);
+ assert.equal(q.official.reference.assigned,true);
+ assert.deepEqual([q.official.table.actual,q.official.comparison],[null,null]);
+ l.actual.update([reading(130,1.474,{created:-500,coverage:at(-50)})],now());
+ const changed=l.snapshot(now(),a);
+ assert.equal(l.actual.readings(a).length,130);
+ assert.equal(changed.official.intervals.length,1);
+ assert.ok(Math.abs(changed.official.intervals[0].percent-.2)<1e-10);
+ assert.equal(changed.official.reference.assigned,true);
+ assert.deepEqual([changed.turnTotals.settled,changed.turnTotals.actual],[1,1.474]);
+ assert.equal(changed.rounds[0].weeklyActual.percent,null);
+ assert.deepEqual([changed.official.table.actual,changed.official.comparison],[null,null]);
+});
+test('a historical posting can update the group without locating it on a turn or losing earlier evidence',()=>{
+ const l=ledger(), opts={created:-800};
+ log(l,a,'early',-700,-600,10);log(l,a,'late',-300,-200,20);
+ l.actual=usage(reading(10,1.2,opts),reading(20,1.2,opts),reading(30,1.45,opts),reading(40,1.45,opts));
+ const q=l.snapshot(now(),a);
+ assert.equal(q.official.reference.kind,'historical');assert.equal(q.official.reference.assigned,true);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[2,1.45]);
+ assert.deepEqual(q.official.intervals,[{fromAt:at(20),toAt:at(30),percent:.25,clipped:false}]);
+ assert.equal(q.official.table.actual,null);assert.equal(q.official.comparison,null);
+ assert.ok(q.rounds.every(r=>r.weeklyActual.percent===null && !r.weeklyComparison));
+ assert.deepEqual(l.actual.readings(a).map(p=>p.percent),[1.2,1.2,1.45,1.45]);
+ const previous={planType:'example',primary:{windowDurationMins:10080,resetsAt:base/1000}};
+ const past=(s,n)=>reading(s,n,{...opts,plan:previous,fetchedAt:at(s+1)});
+ l.actual=usage(past(-650,.4),past(-500,.6),reading(10,1.2,opts));
+ const clipped=l.snapshot(now(),a);
+ assert.equal(clipped.official.intervals[0].clipped,true);
+ assert.equal(clipped.official.reference,undefined);
+ assert.equal(clipped.turnTotals.settled,0);
+});
+test('uncertain historical ownership never promotes the reference to a session total',()=>{
+ for(const reason of ['gap','late','zero','truncated','worker','unknown','started-before','account','revised','empty','incomplete','journal']){
+  const l=ledger(),opts={created:-800};
+  log(l,a,'prior',-600,-400,10);
+  if(reason==='worker'){l.register({id:b,parentId:a});log(l,b,'orphan',-590,-580,10,'missing');}
+  if(reason==='unknown')l.tasks.get(a+':prior').status='unknown';
+  if(reason==='started-before')log(l,a,'outside',-900,-810,10);
+  const history=[];
+  if(reason==='gap')history.push(reading(10,1,opts),reading(15,null,{...opts,status:'unavailable'}));
+  if(reason==='late')history.push(reading(10,1,opts));
+  if(reason==='account')history.push(reading(10,1,{...opts,account:'different'}));
+  if(reason==='revised')history.push(reading(10,1.2,opts));
+  const coverage=['account','gap'].includes(reason)?at(-100):reason==='late'?at(11):reason==='empty'?null:0;
+  l.actual=usage(...history,reading(30,reason==='zero'?0:1,{...opts,coverage}));
+  if(reason==='truncated')l.actual.truncatedAt=at(-700);
+  if(reason==='journal')l.journal={error:true};
+  const q=l.snapshot(now(),a,undefined,reason!=='incomplete');
+  assert.ok(!q.official.reference?.assigned,reason);
+  assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[0,null],reason);
+  assert.equal(q.official.comparison,null,reason);
+ }
+});
+test('historical exact groups win and partial task history cannot be double counted',()=>{
+ const l=ledger();
+ log(l,a,'pre',-500,-490,10);log(l,a,'later',-200,-190,10);
+ const previous={planType:'example',primary:{windowDurationMins:10080,resetsAt:base/1000}};
+ // These observations were collected before the reset in the previous cycle.
+ const past=(s,n)=>reading(s,n,{created:-600,plan:previous,fetchedAt:at(s+1)});
+ l.actual=usage(past(-400,.8),past(-100,1.25),reading(20,1.25,{created:-600}));
+ assert.equal(l.actual.history.get(a).length,3);
+ const q=l.snapshot(now(),a);
+ assert.equal(q.official.historical,true);assert.equal(q.official.reference,undefined);
+ assert.equal(q.turnTotals.settled,1);assert.ok(Math.abs(q.turnTotals.actual-.45)<1e-10);
 });
 test('first lifetime reading requires an intact same-week log; prior weeks remain historical',()=>{
  const tasks=[turn(2,12),turn(13,22)],u=usage(reading(25,0.5));

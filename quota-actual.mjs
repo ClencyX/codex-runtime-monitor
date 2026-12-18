@@ -1,4 +1,6 @@
 import {createHash} from 'node:crypto';
+import {quotaRetention} from './quota-journal.mjs';
+import {reportedEstimate} from './quota-estimate.mjs';
 
 const day = 86_400_000;
 // Provisional alignment for partial totals. Both offsets start at the raw
@@ -163,30 +165,42 @@ export function usagePoints(response, threads, account, limits, now, coverage) {
 
 function usableRecord(p,now) {
   return threadId(p.source) && /^[a-f0-9]{64}$/.test(p.scope) && typeof p.grouped === 'boolean' &&
-    valid(p.at) && p.at <= now+5000 && valid(p.asOf) && p.asOf <= p.at+5000 && p.asOf >= now-8*day &&
+    valid(p.at) && p.at <= now+5000 && valid(p.asOf) && p.asOf <= p.at+5000 && p.asOf >= now-quotaRetention &&
     (p.cycle === null || valid(p.cycle) && p.cycle > p.at && p.asOf >= p.cycle-7*day) &&
     (p.coveredFrom === null || valid(p.coveredFrom)) &&
     (['available','partial'].includes(p.status) && valid(p.percent) || p.status === 'unavailable' && p.percent === null);
 }
 
-// Use the same unrounded, per-turn estimates as the table. An explicitly interrupted
-// turn with no usage has zero weight under the existing estimate policy.
+// Display-only zeros contribute to the known subtotal, never to the
+// independent comparison. This also covers a missing interruption sample.
 function intervalEstimate(turns, estimates) {
-  let percent = 0, pending = false;
+  let percent = 0, pending = false, missing = false, stoppedGap = false;
   for (const task of turns) {
     const share = estimates.get(task.key);
-    if (!share && task.status === 'terminated' && task.interrupted && !task.tokenHistory?.size) continue;
-    if (!share || share.partial || (!share.pending && !valid(share.percent))) return {percent:null, pending:false};
+    if (!share || share.partial || (!share.pending && !valid(share.percent))) {
+      missing = true;
+      if (task.status === 'terminated') stoppedGap = true;
+      continue;
+    }
     if (share.pending) pending = true;
     else percent += share.percent;
+  }
+  if (missing) {
+    // A stopped turn may have a zero token sample but no settled share.
+    // Keep the display subtotal separate from the complete comparison.
+    if (stoppedGap && turns.length > 1) {
+      const {known,incomplete,estimate} = estimateTotals(turns,estimates);
+      if (known) return {percent:null,pending:false,subtotal:estimate,known,incomplete};
+    }
+    return {percent:null,pending:false};
   }
   return {percent:pending ? null : percent, pending};
 }
 
-function estimateTotals(keys, estimates) {
+export function estimateTotals(turns, estimates) {
   let estimate=0, known=0, incomplete=0;
-  for(const key of keys) {
-    const share=estimates.get(key);
+  for(const task of turns) {
+    const share=reportedEstimate(task,estimates.get(task.key));
     if(!valid(share?.percent))continue;
     estimate+=share.percent;
     known++;
@@ -215,9 +229,11 @@ function settledTotals(keys, groups) {
 
 // The table header covers the full selected history, even when the official
 // window is delayed, unavailable or narrower than the retained history.
-export function turnTotals(tasks, estimates, groups) {
+export function turnTotals(tasks, estimates, groups, reference) {
   const keys=tasks.map(t=>t.key);
-  return {count:keys.length,...estimateTotals(keys,estimates),...settledTotals(keys,groups)};
+  const settled=reference?.assigned && reference.kind==='historical' && reference.count===keys.length && !groups.size
+    ? {settled:reference.count,actual:reference.actual} : settledTotals(keys,groups);
+  return {count:keys.length,...estimateTotals(tasks,estimates),...settled};
 }
 
 export class ActualUsage {
@@ -229,6 +245,7 @@ export class ActualUsage {
     this.complete = new Set();
     this.revisions = new Map();
     this.active = new Map();
+    this.oldest=Infinity;
     this.status = enabled ? 'loading' : 'disabled';
   }
 
@@ -244,6 +261,7 @@ export class ActualUsage {
     const list = this.history.get(point.source) ?? [];
     const last=list.at(-1);
     const stored=appendReading(list,point);
+    this.oldest=Math.min(this.oldest,point.asOf);
     this.history.set(point.source,list);
     if (persist && stored!==last) this.journal?.append(stored.at,stored,now);
     return stored;
@@ -256,6 +274,7 @@ export class ActualUsage {
   }
 
   activate(p,proof) {
+    this.oldest=Math.min(this.oldest,p.asOf??p.at);
     this.active.set(p.source,p);
     const raw=this.history.get(p.source)??[];
     const view=alignedReadings(raw,p,proof);
@@ -264,14 +283,34 @@ export class ActualUsage {
     this.revisions.set(p.source,revisionCutoff(view??raw,p.scope));
   }
 
+  // Task boundaries have a longer horizon. A quiet or disconnected client
+  // must not reuse expired readings just because no refresh has arrived.
+  expire(now) {
+    const cutoff=now-quotaRetention;
+    if(this.oldest>=cutoff)return;
+    this.oldest=Infinity;
+    for(const [source,list] of this.history){
+      const keep=list.filter(p=>p.asOf>=cutoff);
+      for(const p of keep)this.oldest=Math.min(this.oldest,p.asOf);
+      if(keep.length===list.length)continue;
+      if(keep.length)this.history.set(source,keep);
+      else this.history.delete(source);
+      const view=this.aligned.get(source);
+      if(view)this.aligned.set(source,view.filter(p=>p.asOf>=cutoff));
+      const point=this.active.get(source);
+      if(point)this.revisions.set(source,revisionCutoff(this.readings(source),point.scope));
+    }
+    for(const [source,p] of this.active){
+      const at=p.asOf??p.at;
+      if(at>=cutoff){this.oldest=Math.min(this.oldest,at);continue;}
+      this.active.delete(source);this.aligned.delete(source);this.revisions.delete(source);
+    }
+  }
+
   update(points,now,fallback,sessionOnly=false) {
     this.status = 'unavailable';
     this.active.clear();this.revisions.clear();this.aligned.clear();
-    for (const [source,list] of this.history) {
-      const keep = list.filter(p => p.asOf >= now-8*day);
-      if (keep.length) this.history.set(source,keep);
-      else this.history.delete(source);
-    }
+    this.expire(now);
     for (const p of points) {
       // A ranking response without account limits is provisional. If the
       // account query failed, don't displace the last comparable series.
@@ -304,7 +343,7 @@ export class ActualUsage {
     if(!point || !usableRecord(point,now) || point.provisional)return false;
     const proof=typeof verify==='function'?verify(point):null;
     if(!proof && verify!==point.scope)return false;
-    if(history.some(p=>p.asOf<now-8*day))this.history.set(source,history.filter(p=>p.asOf>=now-8*day));
+    this.expire(now);
     this.activate({...point,stale:true,failedAt:now},proof);
     return true;
   }
@@ -470,15 +509,18 @@ export class ActualUsage {
     if (!partial && !(summary.historical && p.status === 'available' && p.createdAt >= oldEdge)) return null;
     const fromAt = Math.max(oldEdge,p.createdAt), toAt = partial ? newEdge : p.asOf;
     if (fromAt >= toAt) return null;
-    if (summary.intervals.some(i => i.fromAt < toAt && i.toAt > fromAt)) return null;
-    const window=this.windowTurns(source,turns,estimates,fromAt,toAt,totals,initial);
+    // A later posting after reset cannot intersect a completed historical
+    // turn. Keep its interval visible without adding it to the sum twice.
+    if (summary.intervals.some(i => i.fromAt < toAt && i.toAt > fromAt &&
+        (partial || i.clipped || i.fromAt < p.cycle-7*day))) return null;
+    const window=this.windowTurns(source,turns,estimates,fromAt,toAt,totals,initial,partial && !initial);
     if(!window)return null;
     return {members:window.members,value:{kind:partial?'partial':'historical', ...(partial ? rollingPolicy : {}),
       ...window.value,actual:p.percent}};
   }
 
-  windowTurns(source,turns,estimates,fromAt,toAt,totals,initial) {
-    const members = new Set();
+  windowTurns(source,turns,estimates,fromAt,toAt,totals,initial,allowClippedOnly=false) {
+    const included = new Map();
     let excluded=0;
     for (const t of turns) {
       if (t.source !== source || t.internal || t.start >= toAt || (t.end ?? Infinity) <= fromAt) continue;
@@ -492,10 +534,13 @@ export class ActualUsage {
         excluded++;
         continue;
       }
-      members.add(t.key);
+      included.set(t.key,t);
     }
-    if (!members.size) return null;
-    return {members,value:{fromAt,toAt,count:members.size,...estimateTotals(members,estimates),excluded}};
+    // The last remaining turn can itself straddle the left edge. Keep
+    // a reference for reconciliation without assigning this turn a cost.
+    if (!included.size && !(allowClippedOnly && excluded)) return null;
+    const members=new Set(included.keys());
+    return {members,value:{fromAt,toAt,count:members.size,...estimateTotals(included.values(),estimates),excluded}};
   }
 
   // Retain the official-window comparison independently of the full table.

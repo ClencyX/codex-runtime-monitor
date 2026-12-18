@@ -47,6 +47,8 @@
   const label=ref.kind==='partial'?rollingLabel(ref,t):t('历史累计');
   const parts=[label+' '+date(ref.fromAt)+' – '+date(ref.toAt),
    estimateCoverage(ref.known,ref.count,ref.incomplete,t)];
+  if(ref.kind==='historical')parts.push(ref.assigned?
+   t('已计入会话合计，未计入本周新增'):t('仅供对照，未计入会话合计'));
   if(ref.excluded)parts.push(t('另有 {n} 轮跨界或未确认').replace('{n}',ref.excluded));
   return parts.join(' · ');
  }
@@ -106,16 +108,44 @@
  }
  function comparisonEstimate(group,format,t){
   const total=group.estimate;
-  const valid=Number.isFinite(total?.percent)&&total.percent>=0&&!total.pending;
-  return {valid,estimated:valid?'*'+format(total.percent):total?.pending?t('待结算'):'—'};
+  const amount=total?.subtotal??total?.percent;
+  const valid=Number.isFinite(amount)&&amount>=0&&!total.pending;
+  const knownOnly=total?.subtotal!=null||group.direction==='initial'||group.direction==='updated';
+  const coverage=knownOnly?estimateCoverage(total.known,group.count,total.incomplete,t):'';
+  return {valid,amount,knownOnly,coverage,estimated:valid?'*'+format(amount):total?.pending?t('待结算'):'—'};
+ }
+ // A settled subset alone can establish a shortfall. Never promote the
+ // subtotal to a full comparison or infer missing shares from visible rows.
+ function postingNotice(group,format,t){
+  const {estimate:e,actual,settledEstimate:settled}=group;
+  if(!(group.count>1)||group.direction==='reverse'||!Number.isFinite(actual)||actual<0)return null;
+  if(!settled&&(!e||e.pending||e.partial||e.incomplete))return null;
+  const amount=settled?settled.percent:e.subtotal??e.percent;
+  const count=settled?settled.count:e.known??group.count;
+  if(!(count>0&&count<=group.count)||!Number.isFinite(amount)||
+     amount<=Math.max(2*actual,actual+0.02)+1e-9)return null;
+  const basis=count<group.count?t('仅统计已结算的 {k}/{n} 轮，预估合计 {value}。')
+   .replace('{k}',count).replace('{n}',group.count).replace('{value}','*'+format(amount))+'\n':'';
+  if(group.possibleCrossPosting)return {label:t('可能存在跨组补录'),tip:basis+
+   t('本组实际周耗偏低，后续分组偏高，会话实际合计与已知预估接近。部分用量可能记在后续分组，也可能是预估误差。尚不能确认已全部入账。')};
+  const tip=t('实际周耗不足预估值的一半，且相差超过 0.02 个百分点。可能有用量尚未入账，也可能是预估偏高。');
+  return {label:t('等待延迟入账'),tip:basis+tip};
+ }
+ function appendNotice(cell,notice){
+  if(!notice)return;
+  const hint=root.document.createElement('strong');
+  hint.className='quota-delay';
+  hint.textContent=notice.label;
+  cell.appendChild(hint);
  }
  // Keep the turn count in the header's normal type and emphasize only the sum.
- function setQuotaSummary(element,count,total){
-  if(element.textContent===count+total)return;
+ function setQuotaSummary(element,count,total,notice){
+  if(element.textContent===count+total+(notice?.label??''))return;
   if(!total){element.replaceChildren();return;}
   const amount=root.document.createElement('strong');
   amount.textContent=total;
   element.replaceChildren(count,amount);
+  appendNotice(element,notice);
  }
  // Use the actual column's row span as the lifetime of both totals. The
  // headers own the floating labels so column resizing and horizontal scrolling
@@ -146,9 +176,11 @@
     active=match;
     active?.row.classList.add('quota-pinned-source');
     head.classList.toggle('has-quota-pin',!!active);
+    head.classList.toggle('has-quota-delay',!!active?.notice);
     pins.forEach((pin,i)=>{
      pin.hidden=!active;
-     setQuotaSummary(pin.firstElementChild,i===1&&active?active.count:'',active?.labels[i]??'');
+     pin.classList.toggle('quota-reference',i===1 && !!active?.referenceOnly);
+     setQuotaSummary(pin.firstElementChild,i===1&&active?active.count:'',active?.labels[i]??'',i===1?active?.notice:null);
      pin.title=active?.tips[i]??'';
     });
    }
@@ -170,13 +202,17 @@
     const cell=row.querySelector('.quota-merged');
     if(!cell)return;
     const count=ref?'':t('共 {n} 轮').replace('{n}',data.count)+' ';
-    const known=ref||group.direction==='initial'||group.direction==='updated';
-    const estimated=ref?(Number.isFinite(ref.estimate)?'*'+format(ref.estimate):'—'):comparisonEstimate(group,format,t).estimated;
-    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t('合计');
+    const summary=ref?null:comparisonEstimate(group,format,t);
+    const known=ref||summary.knownOnly;
+    const estimated=ref?(Number.isFinite(ref.estimate)?'*'+format(ref.estimate):'—'):summary.estimated;
+    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t(group.historical?'历史窗口累计推算':group.basis==='window'?'窗口累计推算':'合计');
     const labels=[t(known?'已知合计':'合计')+' '+estimated,label+' '+format(data.actual)];
     const start=cell.querySelector('.quota-total')||cell;
     const tips=start===cell?[labels[0],count+labels[1]]:[row.querySelector('.quota-sum-owner')?.title||labels[0],cell.title];
-    groups.push({row,cell,start,count,labels,tips});
+    if(start===cell&&summary?.coverage)tips[0]+='\n'+summary.coverage;
+    const notice=ref?null:postingNotice(group,format,t);
+    if(notice&&start===cell)tips[1]+='\n'+notice.tip;
+    groups.push({row,cell,start,count,labels,tips,notice,referenceOnly:ref && !ref.assigned});
    });
    refresh();
   };
@@ -211,6 +247,7 @@
     return '—';
    };
    const estimateTitle=share=>{
+    if(share?.stoppedZero)return t('任务终止，未记录输入或输出用量。按 0% 计入预估，仅供本地统计。');
     let title=(share?.partial?t('仅含已观测时段')+' · ':'')+t('按本机记录分摊周额度变动。未缓存输入、缓存、输出权重为 1、0.05、5；GPT-6.2 Astra 乘 4，其余模型按基准估算。')+(share?.pending?' · '+t('待结算'):'');
     if(share?.workers)title+=' · '+t('含工作子任务')+' ('+share.workers+')';
     return title;
@@ -242,7 +279,7 @@
    const o=q?.official,windowTotals=enabled?o.table:null,totals=q?.turnTotals;
    const info=officialSummary(o,t,officialPercent,date);
    const rolling=enabled?o.rolling:null;
-   const directions=rolling?((rolling.initial?t('首笔 1 组')+' · ':'')+
+   const directions=rolling?((rolling.initial?t('首笔 1 组')+' · ':'')+(rolling.window?t('窗口累计 1 组')+' · ':'')+
     t('正向 {f} 组 · 反向 {r} 组').replace('{f}',rolling.forward).replace('{r}',rolling.reverse)):'';
    const timing=[];
    if(windowTotals)timing.push(t('官方窗口:')+' '+date(windowTotals.fromAt)+' – '+date(windowTotals.toAt));
@@ -250,6 +287,11 @@
    if(o?.asOf)clocks.push(t('统计截至')+' '+date(o.asOf));
    if(o?.fetchedAt)clocks.push(t(o.stale?'刷新失败时间':'本次查询')+' '+date(o.fetchedAt));
    if(clocks.length)timing.push(clocks.join(' · '));
+    if(o?.priorAt)timing.push(t('读数中断后累计有变化，表头暂保留截至 {time} 的合计').replace('{time}',date(o.priorAt)));
+   if(rolling?.historyAt && o.windowSummary){
+    timing.push(t('最新部分累计 {value}（含跨界用量，仅供参考）').replace('{value}',officialPercent(o.windowSummary.actual)));
+    timing.push(t('表头含历史窗口推算，截至 {time}').replace('{time}',date(rolling.historyAt)));
+   }
    if(o?.stale)timing.push(t('刷新失败，显示本地缓存'));
    // Keep failures and missing data visible even without a usable window.
    const showStatus=!enabled || !!o?.sessionReading || !['partial','available'].includes(o?.stale?o.cachedStatus:o?.status) || o?.provisional;
@@ -338,52 +380,52 @@
       if(row.id===group.anchorId){
        estimate.className='quota-sum-owner';
        const total=group.estimate;
-       const {valid,estimated}=comparisonEstimate(group,officialPercent,t);
+       const {valid,amount,knownOnly,coverage,estimated}=comparisonEstimate(group,officialPercent,t);
        const count=group.count===1?t('单轮'):t('共 {n} 轮').replace('{n}',group.count);
        const range=count+' · '+date(group.fromAt)+' – '+date(group.toAt);
        const exact=n=>n.toLocaleString(locale,{maximumSignificantDigits:12})+'%';
        actual.textContent=count;
-       const initial=group.direction==='initial', updated=group.direction==='updated';
+       const initial=group.direction==='initial', updated=group.direction==='updated', windowTotal=group.basis==='window';
        if(group.count!==1){
-        if((initial || updated) && valid)addKnownTotal(estimate,estimated,t);
+        if(knownOnly && valid)addKnownTotal(estimate,estimated,t);
         else addTotal(estimate,estimated,t);
        }
        addTotal(actual,officialPercent(group.actual),t,group.count===1?null:'合计');
-       estimate.title=range+'\n'+t(initial || updated?'已知合计':'预估合计')+' '+(valid?'*'+exact(total.percent):total?.pending?t('待结算'):t('数据不完整'))+'\n'+estimate.title;
+       const notice=postingNotice(group,officialPercent,t);
+       appendNotice(actual,notice);
+       estimate.title=range+'\n'+t(knownOnly?'已知合计':'预估合计')+' '+(valid?'*'+exact(amount):total?.pending?t('待结算'):t('数据不完整'))+'\n'+estimate.title;
+       if(coverage)estimate.title=coverage+'\n'+estimate.title;
        actual.title=range+'\n'+t('实际合计')+' '+exact(group.actual);
-       if(updated){
+       if(updated && !windowTotal){
         const badge=root.document.createElement('small');
         badge.textContent=t('合并推算');
         actual.appendChild(badge);
-        const coverage=estimateCoverage(total.known,group.count,total.incomplete,t);
-        estimate.title=coverage+'\n'+estimate.title;
         actual.title+='\n'+t('本批统计截至')+' '+date(group.lastAt)+'\n'+
          t('按更新后的累计读数推算，单轮归属可能变化')+'\n'+coverage;
        }else if(group.direction){
         const reverse=group.direction==='reverse';
-        const label=t(initial?'首笔累计推算':reverse?'反向推算':'正向推算');
+        const label=t(initial?'首笔累计推算':group.historical?'历史窗口累计推算':windowTotal?'窗口累计推算':reverse?'反向推算':'正向推算');
         const badge=root.document.createElement('small');
         badge.textContent=label;
         actual.appendChild(badge);
         actual.title=label+' · '+rollingLabel(group,t)+'\n'+range;
-        if(initial){
-         const coverage=estimateCoverage(total.known,group.count,total.incomplete,t);
-         estimate.title=coverage+'\n'+estimate.title;
-         actual.title+='\n'+t('本批统计截至')+' '+date(group.firstAt)+'  '+exact(group.actual)+
-          '\n'+t('采用首笔部分累计，可能仍有用量未入账')+'\n'+coverage;
+        if(initial || windowTotal){
+         actual.title+='\n'+t('本批统计截至')+' '+date(windowTotal?group.lastAt:group.firstAt)+'  '+exact(group.actual)+
+          '\n'+t(windowTotal?'按窗口内已入账的累计推算，后续可能补录':'采用首笔部分累计，可能仍有用量未入账')+'\n'+coverage;
         }else{
          const rule=t(reverse?'仅移出历史用量，前值减后值':'仅有新增用量，后值减前值');
          actual.title+='\n'+date(group.firstAt)+'  '+exact(group.before)+' → '+date(group.lastAt)+'  '+exact(group.after)+
           '\n'+rule+' · '+exact(group.actual);
         }
        }
+       if(notice)actual.title+='\n'+notice.tip;
       }else{
        actual.textContent=t('见合计');
        actual.title=t('合计见该区间最后一轮');
       }
      }else if(ref){
       actual.rowSpan=span;
-      actual.className='quota-merged quota-reference';
+      actual.className=ref.assigned?'quota-merged':'quota-merged quota-reference';
       const label=t(ref.kind==='partial'?'部分累计':'历史累计');
       actual.title=label+' '+ref.actual.toLocaleString(locale,{maximumSignificantDigits:12})+'%\n'+noteForReference;
       if(row.id===ref.anchorId){

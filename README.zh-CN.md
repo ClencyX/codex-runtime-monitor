@@ -14,7 +14,7 @@
 
 [查看完整窗口长图](docs/images/overview-zh.png) · [查看英文深色界面](docs/images/overview-en.png) · [了解周耗统计](#weekly-usage)
 
-*本文对应源码 v0.1.12。截图与动图由真实界面和合成数据生成，图中已开启可选的会话用量查询。顶部 Release 徽章显示 GitHub 最新正式版。*
+*本文对应源码 v0.1.14。截图与动图由真实界面和合成数据生成，图中已开启可选的会话用量查询。顶部 Release 徽章显示 GitHub 最新正式版。*
 
 ## 快速开始
 
@@ -22,9 +22,11 @@
 
 1. 从[发布页](https://github.com/ClencyX/codex-runtime-monitor/releases/latest)下载 **Source code (zip)** 并完整解压。无需安装 npm 依赖或构建。
 2. 双击 **`启动监控.cmd`**。程序优先使用 Edge 独立窗口。如果窗口没有出现，在浏览器打开 <http://127.0.0.1:47831/>。
-3. 开始一轮 Codex 任务。监控默认跟随最新的主会话。要一直观察某个任务，取消「自动跟随最新会话」，再从列表选择。
+3. 开始一轮 Codex 任务。监控默认跟随最新的主会话。展开会话列表，正在运行的会话排在前面并显示青色圆点，左侧勾选表示当前查看的会话。手动切换会关闭自动跟随。
 
-要停止监控，请点击窗口底部「退出监控」，或双击 `停止监控.cmd`。只关窗口会保留后台采样，再次启动可回到原服务。退出监控不会结束 Codex 任务。
+要停止监控，请点击窗口底部「退出监控」，或双击 `停止监控.cmd`。退出监控不会结束 Codex 任务。
+
+**升级前请先退出旧版监控。** 只关窗口会让旧服务继续运行，新版启动时可能仍会连接到旧服务。退出后，将新版压缩包解压到新目录，再双击其中的 `启动监控.cmd`。
 
 <details>
 <summary>从源码启动、指定数据目录或更换端口</summary>
@@ -75,6 +77,8 @@ node --disable-warning=ExperimentalWarning server.mjs --port 47832 --open
 
 **比较时看同一组轮次。** 图中 11:20 和 11:50 两轮预估合计 `*0.88%`，正向推算合计 `0.85%`。两项合计会跟随这一组停在表头下方。表头的 5/5 和 4/5 分别表示两列在本地保留的 5 轮中覆盖了多少轮，合计范围可以不同。
 
+同组实际周耗明显低于已结算的预估合计时，表格会显示橙色的**「等待延迟入账」**。如果截至官方统计时间的实际与预估合计接近，后续分组的实际周耗又高于预估，提示可能改为**「可能存在跨组补录」**。预估误差也可能造成这种现象。两种提示都不改变合计。
+
 ### 启用官方会话查询（可选）
 
 点击右上角 **⚙ 设置 → 数据采集 → 官方会话用量查询**，核对查询范围后选择「启用查询」。首次使用默认关闭。需要本机已通过 ChatGPT 登录的 Codex 和可读的会话数据库。
@@ -82,7 +86,7 @@ node --disable-warning=ExperimentalWarning server.mjs --port 47832 --open
 - 监控向 OpenAI 查询所选主会话及近 8 天活跃的本机主会话。请求正文只包含主会话 ID、创建时间和已知子会话 ID。
 - 账户额度、会话用量和网络流量可以分别开关，修改立即生效，重启后保留。关闭账户查询后仍可查询会话累计，缺少套餐或周额度周期时暂停新增结算。
 - 服务运行时约每 5 分钟查询一次，官方批次可能更新得更慢。刷新失败时，已核对的缓存仍可查看。停止服务后不再采集新读数。
-- 「官方窗口」是监控对照本地记录的时间范围。对于部分累计，监控暂从「统计截至」往前退 45 分钟，再回看 7 天。入账延迟、补录和窗口移动都可能改变分组。将鼠标移到面板右下角的**问号** 查看计算说明，或阅读[计算示例](CHANGELOG.md)。
+- 「官方窗口」是监控对照本地记录的时间范围。对于部分累计，监控暂从「统计截至」往前退 45 分钟，再回看 7 天。入账延迟、补录和窗口移动都可能改变分组。将鼠标移到面板右下角的问号上可查看计算说明，或阅读[计算示例](CHANGELOG.md)。
 
 [![设置中的三项采集开关与界面选项](docs/images/settings-zh.png)](docs/images/settings-zh.png)
 
@@ -105,7 +109,7 @@ node --disable-warning=ExperimentalWarning server.mjs --port 47832 --open
 
 - 点击右上角的齿轮，在「界面与提醒」中切换语言、颜色模式或修改无活动提醒时间。会话名与任务内容保持原文。
 - 会话选择固定在顶部。在「设置 → 模块顺序」选择「调整顺序」，可拖动列表或用箭头调整，也可点击「在主窗口拖动」。任务步骤在有计划时显示，位置固定。折叠后仍会采样。拖动额度、连接或最近活动表格底部可改变高度。
-- 只有点击「检查更新」才会查询 GitHub 正式版。更新时先退出服务，再将新版解压到独立目录运行。程序不会自动安装。
+- 点击「检查更新」可查询 GitHub 最新正式版。程序不会自动检查或安装更新。
 
 [![设置面板的「界面与提醒」，展开模块顺序后可使用箭头或在主窗口拖动](docs/images/arrange-zh.png)](docs/images/arrange-zh.png)
 
@@ -121,16 +125,28 @@ node --disable-warning=ExperimentalWarning server.mjs --port 47832 --open
 | --- | --- |
 | 任务与活动 | 使用本地 JSONL 和只读 SQLite。活动记录受日志完整性和窗口历史限制。 |
 | 账户额度 | 读取本地快照，并通过已登录的 Codex 查询账户限额。`CODEX_MONITOR_CODEX_BIN` 可指定程序路径。设置 `CODEX_MONITOR_QUOTA_DISABLED=1` 可关闭主动额度查询，包括会话查询。 |
-| 会话用量 | 开启后才发送上述会话元数据。凭据仅在内存中使用。额度记录在 Codex 数据目录的 `cache/codex-runtime-monitor/quota-v2/` 保留约 8 天。 |
+| 会话用量 | 开启后才发送上述会话元数据。凭据仅在内存中使用。Codex 数据目录的 `cache/codex-runtime-monitor/quota-v2/` 保留约 8 天的额度读数和 Token 数量。为还原早期统计窗口，任务起止时间、状态及关联信息保留约 16 天。 |
 | 流量与更新 | 通过本机 Windows 端点和 Mihomo 命名管道匹配 TCP/UDP 流量。曲线最多保留 30 分钟，服务重启后重新采集。手动检查更新只请求 GitHub 公开发布信息。 |
 
 <details>
 <summary>开发、验证与反馈</summary>
 
-源码使用 Node.js 内置模块、浏览器 JavaScript/CSS、PowerShell 和少量 C#。在项目根目录运行测试，或在安装了 Edge 的 Windows 上用合成数据重新生成截图。
+源码使用 Node.js 内置模块、浏览器 JavaScript 和 CSS、PowerShell 及少量 C#。在项目根目录打开 PowerShell，运行常规测试。
 
 ```powershell
-node --disable-warning=ExperimentalWarning --test --test-concurrency=1
+$tests = Get-ChildItem -File -Name -Filter '*.test.mjs' | Where-Object { $_ -ne 'network-native.test.mjs' }
+node --disable-warning=ExperimentalWarning --test --test-concurrency=1 $tests
+```
+
+Windows 原生 TCP/UDP 联调单独运行。它会在本机建立回环连接，核对端口所属进程。如果回环通信受限，测试可能超时。超时后若进程仍未退出，可按 `Ctrl+C` 结束。
+
+```powershell
+node --disable-warning=ExperimentalWarning --test network-native.test.mjs
+```
+
+以下命令在安装了 Edge 的 Windows 上用合成数据重新生成文档截图和动图，会覆盖 `docs/images/` 中的对应文件。
+
+```powershell
 node docs/render-screenshots.mjs
 ```
 

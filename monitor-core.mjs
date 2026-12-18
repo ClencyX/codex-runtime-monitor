@@ -151,6 +151,27 @@ function receivedAgentMessage(s,p,at,ordinal){
  s.events.push({key,at,label,kind:'activity',durationMs:null});
  s.events.sort((a,b)=>a.at-b.at);activity(s,at,label);
 }
+// Use the same task boundaries for the detail view and the session picker.
+// The background reader retains just the latest boundary, never the payload.
+export function taskTransition(current,p,recordAt){
+ const id=p.turn_id||p.turnId||null;
+ if(p.type==='task_started'){
+  if(id&&id===current?.turnId)return null;
+  return {turnId:id,status:'running',startedAt:recordAt??timestamp(p.started_at),endedAt:null};
+ }
+ if(!['task_complete','task_completed','turn_aborted','turn_failed'].includes(p.type))return null;
+ if(id&&current?.turnId&&id!==current.turnId)return null;
+ const stopped=p.type==='turn_aborted'||p.type==='turn_failed'||Boolean(p.error)||['failed','cancelled','canceled','incomplete'].includes(p.status);
+ if(!stopped&&current?.status==='terminated')return null;
+ const cause=stopped?terminationCause(p):null;
+ return {turnId:current?.turnId??null,status:stopped?'terminated':'completed',
+  startedAt:current?.startedAt??timestamp(p.started_at),endedAt:recordAt??timestamp(p.completed_at),
+  terminationCode:cause?.code??null,terminationReason:cause?.reason??null};
+}
+export function inheritedStart(p,forkCreatedAt){
+ const started=timestamp(p.started_at);
+ return Number.isFinite(forkCreatedAt)&&Number.isFinite(started)&&started+1000<forkCreatedAt;
+}
 export function reduceRecord(s,r){
  const p=r.payload||{},recordAt=timestamp(r.timestamp),at=Number.isFinite(recordAt)?recordAt:Date.now();
  if(r.type==='session_meta'){
@@ -166,13 +187,14 @@ export function reduceRecord(s,r){
  }
  if(r.type==='event_msg'){
   // Prefer event timestamps: payload task boundaries may be rounded to seconds.
-  if(p.type==='task_started'){if(p.turn_id&&p.turn_id===s.turnId)return;start(s,p,Number.isFinite(recordAt)?recordAt:timestamp(p.started_at)||at);return;}
-  if(p.turn_id&&s.turnId&&p.turn_id!==s.turnId)return;
-  if(['task_complete','task_completed','turn_aborted','turn_failed'].includes(p.type)){
-   if(!s.startedAt)s.startedAt=timestamp(p.started_at);
-   const interrupted=p.type==='turn_aborted'||p.type==='turn_failed'||Boolean(p.error)||['failed','cancelled','canceled','incomplete'].includes(p.status);
-   endTask(s,Number.isFinite(recordAt)?recordAt:timestamp(p.completed_at)||at,interrupted?terminationCause(p):null);return;
+  const change=taskTransition(s,p,recordAt);
+  if(change?.status==='running'){start(s,p,change.startedAt??at);return;}
+  if(change){
+   if(!s.startedAt)s.startedAt=change.startedAt;
+   const cause=change.status==='terminated'?{code:change.terminationCode,reason:change.terminationReason}:null;
+   endTask(s,change.endedAt??at,cause);return;
   }
+  if(p.turn_id&&s.turnId&&p.turn_id!==s.turnId)return;
   if(p.type==='plan_update'||p.type==='plan'){plan(s,p.plan);return;}
   if(p.type==='item_completed'){
    const item=p.item||{},type=String(item.type||'').toLowerCase();
@@ -324,8 +346,7 @@ export class SessionTail{
   // Replayed events carry new file timestamps but retain their original
   // task start in whole seconds. Do not select one as the worker's run.
   if(Number.isFinite(this.forkCreatedAt)&&record.type==='event_msg'&&p.type==='task_started'){
-   const started=timestamp(p.started_at);
-   this.inherited=Number.isFinite(started)&&started+1000<this.forkCreatedAt;
+   this.inherited=inheritedStart(p,this.forkCreatedAt);
   }
   if(this.inherited)return;
   const sourceTurn=record.type==='response_item'&&p.type==='agent_message'
@@ -345,12 +366,27 @@ export class SessionTail{
   while((end=this.buffer.indexOf('\n'))>=0){const line=this.buffer.slice(0,end);this.buffer=this.buffer.slice(end+1);if(this.dropping){this.dropping=false;continue;}try{this.accept(JSON.parse(line));}catch{} }
   if(this.buffer.length>32*1024*1024){this.buffer='';this.dropping=true;}
  }
- poll(){
+ poll(boundary){
   try{
    const size=fs.statSync(this.file).size;
     if(size<this.offset){const keep={id:this.state.id,title:this.state.title};Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.inherited=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
    if(!this.initialized){this.offset=this.fromStart?0:Math.max(0,size-8*1024*1024);this.dropping=this.offset>0;this.initialized=true;}
    if(size>this.offset){const fd=fs.openSync(this.file,'r');try{let budget=12*1024*1024;while(this.offset<size&&budget>0){const b=Buffer.alloc(Math.min(1024*1024,size-this.offset,budget));const n=fs.readSync(fd,b,0,b.length,this.offset);if(!n)break;this.offset+=n;budget-=n;this.consume(this.decoder.write(b.subarray(0,n)));}}finally{fs.closeSync(fd);}}
+   // The tail can contain a delayed end for A without either A's or B's
+   // start. A full replay at this exact offset knows which turn is current.
+   if(!this.state.turnId&&boundary?.offset===size&&
+      this.offset===size&&boundary.task?.turnId&&Number.isFinite(boundary.task.startedAt)){
+    const s=this.state;
+    if(s.events.some(e=>e.turnEnd) && (s.status!==boundary.task.status || s.endedAt!==boundary.task.endedAt)){
+     s.events=s.events.filter(e=>!e.turnEnd);
+     const last=s.events.at(-1);
+     s.lastActivityAt=last?.at??boundary.task.startedAt;
+     s.lastAction=last?.label??'任务已记录';
+    }
+    Object.assign(s,{terminationReason:null,terminationCode:null,terminationAt:null},boundary.task);
+    if(s.status==='terminated')s.terminationAt=s.endedAt;
+    this.logRoutes=null;
+   }
    this.state.readError=null;
   }catch(e){this.state.readError=e.code==='EACCES'?'会话日志读取权限不足':'暂时无法读取会话日志';}
  }

@@ -1,6 +1,6 @@
 const I18n=globalThis.CodexMonitorI18n,t=I18n.translate;
 const $=id=>document.getElementById(id);
-let current=null,selected='',online=false,stopped=false,offset=0,busy=false,lastEvents='',lastOptions='',generation=0;
+let current=null,selected='',requestedSession='',online=false,stopped=false,offset=0,busy=false,lastEvents='',generation=0;
 const stateRequestTimeoutMs=4500,stateStaleMs=6500;
 let stateController=null,lastStateReceivedAt=null;
 let windowStorage;try{windowStorage=sessionStorage;}catch{windowStorage={getItem:()=>null,setItem:()=>{}};}
@@ -327,7 +327,6 @@ function taskStatusText(status,reason){return status==='terminated'?'任务终�
 function duration(ms){if(ms===null||!Number.isFinite(ms))return '—';const s=Math.max(0,Math.floor(ms/1000));return s>=3600?`${Math.floor(s/3600)}:${String(Math.floor(s%3600/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`:`${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;}
 function short(ms){return CodexMonitorActivity.formatDuration(ms);}
 function text(id,value){const node=$(id);node.dataset.i18nSource=String(value??'');node.textContent=t(value);}
-function safeOption(title,id,internal=false){const option=document.createElement('option');option.value=id;option.textContent=internal?`${t('内部审查')} · ${title} (${id.slice(0,8)})`:t(title);return option;}
 function stateUrl(id=selected){const params=new URLSearchParams();params.set('quotaLimit',String(isPanelCollapsed('quota-panel')?2:id===quotaScope?quotaLimit:quotaBatch));if(id===quotaScope&&quotaOffset)params.set('quotaOffset',String(quotaOffset));if(id)params.set('session',id);params.set('historySince',String(windowHistory.since));if(windowHistory.initial[id])params.set('initialTurn',windowHistory.initial[id]);if($('show-subtasks').checked)params.set('includeSubtasks','1');if($('show-internal').checked)params.set('includeInternal','1');return '/api/state?'+params.toString();}
 $('quota-refresh').addEventListener('click',async()=>{const button=$('quota-refresh');button.disabled=true;try{const response=await fetch('/api/quota/refresh',{method:'POST',headers:{'X-Monitor-Action':'refresh-quota'}});if(!response.ok&&response.status!==429)throw Error();await poll();}catch{text('quota-status','额度刷新失败，请稍后重试');}finally{button.disabled=false;}});
 for(const id of ['show-subtasks','show-internal']){
@@ -335,13 +334,16 @@ for(const id of ['show-subtasks','show-internal']){
  try{toggle.checked=localStorage.getItem(key)==='true';}catch{}
  toggle.addEventListener('change',()=>{
   try{localStorage.setItem(key,String(toggle.checked));}catch{}
-  generation++;stateController?.abort();lastOptions='';poll();
+  generation++;stateController?.abort();poll();
  });
 }
 try{$('threshold').value=localStorage.getItem('codex-monitor-threshold')||'60';}catch{}
 $('threshold').addEventListener('change',()=>{try{localStorage.setItem('codex-monitor-threshold',$('threshold').value);}catch{}render();});
-$('sessions').addEventListener('change',()=>{selected=$('sessions').value;$('follow').checked=false;current=null;lastEvents='';generation++;stateController?.abort();poll();});
-$('follow').addEventListener('change',()=>{generation++;stateController?.abort();poll();});
+const sessionPicker=new CodexMonitorSessionPicker($,I18n,id=>{
+ if(id===selected&&!requestedSession)return;
+ requestedSession=id;$('follow').checked=false;generation++;stateController?.abort();poll();
+});
+$('follow').addEventListener('change',()=>{requestedSession='';generation++;stateController?.abort();poll();});
 async function stopMonitor(){
  const button=$('stop');
  if(button.disabled||!confirm(t('退出监控服务？这不会停止 Codex。')))return;
@@ -373,20 +375,36 @@ function sessionCount(total,shown){
 }
 async function poll(){if(stopped||busy)return;busy=true;const requestGeneration=generation,controller=new AbortController();stateController=controller;
  const timeout=setTimeout(()=>controller.abort(),stateRequestTimeoutMs);try{
- let url=stateUrl();
- let response=await fetch(url,{cache:'no-store',signal:controller.signal});if(response.status===404){selected='';response=await fetch(stateUrl(''),{cache:'no-store',signal:controller.signal});}if(!response.ok)throw Error();let data=await response.json();
- if(requestGeneration!==generation)return;
- const optionsKey=JSON.stringify(data.sessions.map(x=>[x.id,x.title]));
- if(optionsKey!==lastOptions){$('sessions').replaceChildren(...data.sessions.map(x=>safeOption(x.title,x.id,x.isGuardianReview)));lastOptions=optionsKey;}
+ // Keep the picker, task details and quota on one committed response,
+ // including while a follow-up request, fallback or manual switch waits.
+ const request=id=>fetch(stateUrl(id),{cache:'no-store',signal:controller.signal});
+ const check=()=>{if(controller.signal.aborted || requestGeneration!==generation)throw Error();};
+ let target=requestedSession||selected;
+ let response=await request(target);
+ check();
+ if(response.status===404){target='';response=await request(target);}
+ if(!response.ok)throw Error();
+ let data=await response.json();
+ check();
+ const latest=data.latestSessionId;
+ if($('follow').checked&&latest&&latest!==data.state?.id){
+  target=latest;
+  const picked=await request(target);
+  if(!picked.ok)throw Error();
+  data=await picked.json();
+  check();
+ }
+ // Hiding a worker legitimately selects its visible parent on the server.
+ if(target && data.state?.id!==target && data.sessions.some(s=>s.id===target))throw Error();
  text('subtask-count',sessionCount(data.subtaskSessionCount,data.sessions.filter(x=>x.isWorkAgent&&!x.isGuardianReview).length));
  text('internal-count',sessionCount(data.internalSessionCount,data.sessions.filter(x=>x.isGuardianReview).length));
- const latest=data.latestSessionId;
- if($('follow').checked&&latest&&latest!==selected){selected=latest;const picked=await fetch(stateUrl(selected),{cache:'no-store',signal:controller.signal});if(!picked.ok)throw Error();data=await picked.json();if(requestGeneration!==generation)return;}
- current=data;globalThis.CodexMonitorSettings?.update(data.settings,true);offset=data.serverNow-Date.now();selected=data.state?.id||'';$('sessions').value=selected;
+ current=data;selected=data.state?.id||'';requestedSession='';offset=data.serverNow-Date.now();
+ globalThis.CodexMonitorSettings?.update(data.settings,true);
  lastStateReceivedAt=performance.now();online=true;$('offline').hidden=true;$('health-dot').classList.remove('bad');render();
  }catch{if(requestGeneration===generation){online=false;showOffline('连接不到本机监控服务或读取超时。下方是最后一次读取的记录，不能代表 Codex 的最新状态。');text('health','监控连接中断');}}finally{clearTimeout(timeout);if(stateController===controller)stateController=null;busy=false;}}
 function render(){
  checkStateFreshness();
+ sessionPicker.update(current?.sessions,selected,online);
  const scope=current?.state?.id??'';
  if(scope!==quotaScope)resetQuotaPage(scope);
  quotaView.render(current?.quota,online,Date.now()+offset,!isPanelCollapsed('quota-panel'));
@@ -414,8 +432,7 @@ function render(){
 }
 window.addEventListener('codex-monitor-language-change',()=>{
  for(const node of document.querySelectorAll('[data-i18n-source]'))node.textContent=t(node.dataset.i18nSource);
- lastEvents='';lastConnectionRecords='';lastOptions='';lastNetworkOptions='';
- if(current){$('sessions').replaceChildren(...current.sessions.map(s=>safeOption(s.title,s.id,s.isGuardianReview)));$('sessions').value=selected;}
+ lastEvents='';lastConnectionRecords='';lastNetworkOptions='';
  for(const id of panelIds){const button=$(id).querySelector('.panel-toggle');button.title=t(isPanelCollapsed(id)?'展开':'收起')+' '+button.textContent.replace(/[▾▸]/g,'').trim();}
  render();
 });

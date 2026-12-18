@@ -14,7 +14,7 @@ The monitor reads local Codex records independently of the agent. It needs no AP
 
 [Full dashboard](docs/images/overview-en.png) · [Chinese light theme](docs/images/overview-zh.png) · [Understand weekly usage](#weekly-usage)
 
-*This guide covers source version v0.1.12. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
+*This guide covers source version v0.1.14. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
 
 ## Quick start
 
@@ -22,9 +22,11 @@ Use **Windows with Windows PowerShell and [Node.js 24.x](https://nodejs.org/en/d
 
 1. Download **Source code (zip)** from [Releases](https://github.com/ClencyX/codex-runtime-monitor/releases/latest) and extract the whole archive. There's no npm install or build step.
 2. Double-click **`启动监控.cmd`**. The launcher prefers a standalone Edge window. If the window doesn't appear, open <http://127.0.0.1:47831/> in a browser.
-3. Start a Codex task. The monitor follows the latest main session by default. To watch one task, clear **Follow the latest session** and choose the session from the list.
+3. Start a Codex task. The monitor follows the latest main session by default. Open the session list to see running sessions first, marked with a teal dot. A check mark identifies the session you're viewing. Choosing another session turns off **Follow the latest session**.
 
-To stop monitoring, click **Exit monitor** at the bottom of the window or run `停止监控.cmd`. Closing just the window leaves the service sampling in the background. Launch again to reconnect. Stopping the monitor leaves Codex tasks running.
+To stop monitoring, click **Exit monitor** at the bottom of the window or run `停止监控.cmd`. Your Codex tasks keep running.
+
+**Upgrading? Exit the old monitor first.** Closing the window leaves the service running, so the launcher may reconnect to the old version. Extract the new ZIP to a separate folder and run `启动监控.cmd` from there.
 
 <details>
 <summary>Run from source, choose a data directory or change the port</summary>
@@ -75,6 +77,8 @@ Select **Show subtask sessions** at the top to inspect a child on its own. This 
 
 **Compare the same group of turns.** In the example, the estimates at 11:20 and 11:50 total `*0.88%`. The forward calculation gives `0.85%`. Both totals stay under the header while you scroll through that group. The header shows 5/5 and 4/5 because the two columns cover different subsets of the five retained turns.
 
+An orange **Awaiting posting** label flags a group whose actual usage falls well below its settled estimates. If the actual and estimated totals up to the official cutoff are close and later groups exceed their estimates, you may see **Cross-group posting?** instead. Estimate errors can produce the same pattern. Neither label changes the totals.
+
 ### Enable session queries (optional)
 
 Open **⚙ Settings → Data collection → Session usage**, review the request details and select **Enable checks**. Session usage is off by default. It requires Codex signed in with ChatGPT and a readable local session database.
@@ -105,7 +109,7 @@ On weekly-only plans, the collapsed panel shows estimates for the current and pr
 
 - Open the gear at the top right. Under **Display and alerts**, choose a language, color mode or inactivity threshold. Session names and task text stay in their original language.
 - The session selector stays at the top. Under **Settings → Panel order**, select **Arrange panels**. Drag list items, use the arrows or choose **Drag in main window**. Task steps stay in a fixed position and appear when a session records a plan. Sampling continues while panels are collapsed. Drag the bottom edge of the quota, connection or activity table to change its height.
-- Only **Check for updates** queries GitHub for a release. To update, exit the service and extract the new version to a separate folder. Installation is manual.
+- Click **Check for updates** to check the latest GitHub release. The monitor never checks or installs updates automatically.
 
 [![Display and alerts with panel ordering expanded, move buttons and the option to drag in the main window](docs/images/arrange-en.png)](docs/images/arrange-en.png)
 
@@ -121,16 +125,28 @@ The service listens only on `127.0.0.1`. It reads local logs and SQLite records 
 | --- | --- |
 | Sessions and activity | Local JSONL and read-only SQLite. Coverage depends on log completeness and window history. |
 | Account quota | Local snapshots and account limits queried through your signed-in Codex client. `CODEX_MONITOR_CODEX_BIN` selects the executable. `CODEX_MONITOR_QUOTA_DISABLED=1` disables active quota queries, including session queries. |
-| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. Quota records stay in `cache/codex-runtime-monitor/quota-v2/` under the Codex data directory for about eight days. |
+| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. The local `cache/codex-runtime-monitor/quota-v2/` cache keeps readings and token counts for about 8 days. Turn boundaries, status and linkage metadata are kept for about 16 days to reconstruct earlier windows. |
 | Traffic and updates | Windows endpoints and a local Mihomo named pipe match TCP/UDP traffic. The chart retains up to 30 minutes and starts over on service restart. Manual update checks request public release information from GitHub. |
 
 <details>
 <summary>Development, tests and feedback</summary>
 
-The source uses built-in Node.js modules, browser JavaScript and CSS, PowerShell and a small C# sampler. Run tests from the project root. To regenerate screenshots with synthetic data, use Windows and Edge.
+The monitor uses built-in Node.js modules, browser JavaScript and CSS, PowerShell and a small C# sampler. Run the regular tests in PowerShell from the project root.
 
 ```powershell
-node --disable-warning=ExperimentalWarning --test --test-concurrency=1
+$tests = Get-ChildItem -File -Name -Filter '*.test.mjs' | Where-Object { $_ -ne 'network-native.test.mjs' }
+node --disable-warning=ExperimentalWarning --test --test-concurrency=1 $tests
+```
+
+Run the Windows TCP/UDP integration test separately. It opens local sockets and checks which process owns each port. If loopback traffic is blocked, the test may time out. Press `Ctrl+C` if it stays open after the timeout.
+
+```powershell
+node --disable-warning=ExperimentalWarning --test network-native.test.mjs
+```
+
+To regenerate the documentation images with synthetic data, run this command on Windows with Edge installed. It replaces the generated files in `docs/images/`.
+
+```powershell
 node docs/render-screenshots.mjs
 ```
 

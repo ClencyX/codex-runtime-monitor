@@ -113,8 +113,8 @@ export async function startDemo(){
    weeklyActual:i?{status:'unknown',reason:'incomplete'}:{status:'pending',reason:'pending'}
   }));
   const totals=turnTotals(rounds.map(r=>({key:r.id})),new Map(rounds.map(r=>[r.id,r.weeklyEstimate])),groups);
-  const sessions=[{id:s.id,title:s.title,mtime:now}];
-  if(params.has('includeSubtasks'))sessions.push({id:'demo-qa',isWorkAgent:true,parentId:s.id,
+  const sessions=[{id:s.id,title:s.title,mtime:now,status:s.status}];
+  if(params.has('includeSubtasks'))sessions.push({id:'demo-qa',isWorkAgent:true,parentId:s.id,status:'completed',
     title:words('子任务 qa','Subtask qa')+' · '+s.title,mtime:now-5000});
   return {serverNow:now,lastCheckedAt:now,pollMs:4,source:'本机会话 JSONL + 只读 SQLite',discoveryError:null,
    latestSessionId:s.id,internalSessionCount:3,subtaskSessionCount:1,sessions,state:s,turns:[],
