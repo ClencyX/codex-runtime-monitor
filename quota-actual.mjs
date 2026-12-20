@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {quotaRetention} from './quota-journal.mjs';
-import {reportedEstimate} from './quota-estimate.mjs';
+import {resetDrift} from './quota-turns.mjs';
+import {closedForUsage,reportedEstimate} from './quota-estimate.mjs';
 
 const day = 86_400_000;
 // Provisional alignment for partial totals. Both offsets start at the raw
@@ -87,6 +88,18 @@ function appendReading(list,point) {
   return point;
 }
 
+// A balance refresh can cross a reset while the session endpoint is
+// still serving the exact same batch. Its missing cycle is not a new
+// equation. Never bridge two known cycles, a gap, or a changed total.
+function repeatedBatch(previous,p) {
+  return p.cycle===null && !p.provisional && previous?.cycle>0 &&
+    p.source===previous.source && p.scope===previous.scope &&
+    valid(p.createdAt) && p.createdAt===previous.createdAt &&
+    p.at>=previous.at && p.asOf===previous.asOf &&
+    p.status===previous.status && p.percent===previous.percent &&
+    p.grouped===previous.grouped;
+}
+
 function alignedReadings(raw,latest,proof=neighbors.get(latest)) {
   if(!proof || proof.source!==latest.source || proof.at!==latest.createdAt || proof.scope!==latest.scope)return null;
   const start=latest.cycle-7*day;
@@ -157,7 +170,7 @@ export function usagePoints(response, threads, account, limits, now, coverage) {
       if(!proof)return point;
       const earlier=proof.scopes.get(at-1000),later=proof.scopes.get(at+1000);
       point.cacheProof={earlier,later,stamp:cacheStamp(account,point,earlier,later)};
-      if(cycle)neighbors.set(point,proof);
+      neighbors.set(point,proof);
     }
     return point;
   });
@@ -229,9 +242,9 @@ function settledTotals(keys, groups) {
 
 // The table header covers the full selected history, even when the official
 // window is delayed, unavailable or narrower than the retained history.
-export function turnTotals(tasks, estimates, groups, reference) {
+export function turnTotals(tasks, estimates, groups, reference, waiting=0) {
   const keys=tasks.map(t=>t.key);
-  const settled=reference?.assigned && reference.kind==='historical' && reference.count===keys.length && !groups.size
+  const settled=reference?.assigned && reference.kind==='historical' && reference.count===keys.length-waiting && !groups.size
     ? {settled:reference.count,actual:reference.actual} : settledTotals(keys,groups);
   return {count:keys.length,...estimateTotals(tasks,estimates),...settled};
 }
@@ -273,14 +286,100 @@ export class ActualUsage {
     return this.aligned.get(source) ?? this.history.get(source) ?? [];
   }
 
-  activate(p,proof) {
+  activate(p,proof=neighbors.get(p)) {
     this.oldest=Math.min(this.oldest,p.asOf??p.at);
-    this.active.set(p.source,p);
     const raw=this.history.get(p.source)??[];
-    const view=alignedReadings(raw,p,proof);
-    if(view)this.aligned.set(p.source,view);
+    // Rebuild from the untouched journal on both live and cached reads.
+    // Keep the real query time but use the original batch for settlement.
+    let list=raw;
+    if(raw.some(r=>r.cycle===null)) {
+      list=[];
+      for(const r of raw)if(!repeatedBatch(list.at(-1),r))list.push(r);
+      const last=list.at(-1);
+      if(repeatedBatch(last,p))p={...p,cycle:last.cycle,priorCycle:true};
+    }
+    if(proof)neighbors.set(p,proof);
+    this.active.set(p.source,p);
+    const view=alignedReadings(list,p,proof)??list;
+    if(view!==raw)this.aligned.set(p.source,view);
     else this.aligned.delete(p.source);
-    this.revisions.set(p.source,revisionCutoff(view??raw,p.scope));
+    this.revisions.set(p.source,revisionCutoff(view,p.scope));
+  }
+
+  // A card can end a week days before its scheduled expiry. Replay each
+  // confirmed period independently, including its own delayed postings.
+  // No observation, opening zero or difference is invented at the reset.
+  periods(source,resets) {
+    const active=this.active.get(source);
+    const single=[{usage:this,from:0,through:Infinity,historical:!!active?.priorCycle}];
+    if(!resets.length || !active || active.provisional || !valid(active.asOf) ||
+       !valid(active.createdAt))return single;
+    let rows=this.readings(source);
+    const matches=p=>p.scope===active.scope && p.createdAt===active.createdAt;
+    // An empty row can still identify the current period. Keep it in the
+    // series as a gap. Only independently closed periods may settle here.
+    let gapAfter;
+    if(!valid(active.percent)){
+      if(active.status!=='unavailable' || active.stale || active.sessionReading ||
+         !this.enabled || this.revisions.get(source)>=0)return single;
+      const i=rows.findLastIndex(p=>valid(p.percent)), prior=rows[i];
+      if(!prior || prior.asOf>=active.asOf || prior.at>active.at || !sameCycle(active,active) ||
+         rows.slice(i).some(p=>!matches(p) || p.grouped!==active.grouped || p.provisional) ||
+         rows.slice(i+1).some(p=>!sameCycle(p,active)))return single;
+      // The very first batch after a verified reset may itself be empty.
+      if(!sameCycle(prior,active)&&!resets.some(r=>prior.at<r.from&&prior.asOf<=r.through&&
+         Math.abs(prior.cycle-r.oldCycle)<=2000&&Math.abs(active.cycle-r.cycle)<=resetDrift))return single;
+      gapAfter=prior.asOf;
+    }
+    const parts=[];
+    let from=0;
+    const add=(list,p,reset)=>{
+      const usage=new ActualUsage(this.enabled);
+      usage.complete=this.complete;
+      usage.truncatedAt=this.truncatedAt;
+      // Keep one replay cache entry per boundary, not per journal record.
+      usage.replayKey=reset??this;
+      usage.history.set(source,list);
+      usage.activate(p,neighbors.get(active)??null);
+      parts.push({usage,from,through:reset?.through??Infinity,historical:!!reset||!!p.priorCycle});
+    };
+    for(const reset of resets) {
+      const i=rows.findIndex(p=>p.at>=reset.from);
+      const old=i<0?rows.at(-1):rows[i-1];
+      if(!old?.cycle || !matches(old) || Math.abs(old.cycle-reset.oldCycle)>2000 ||
+         old.asOf>reset.through || !valid(old.percent))continue;
+      if(i<0) {
+        if(!parts.length)return [{...single[0],historical:true,through:reset.through,waitingFrom:reset.from}];
+        add(rows,active,reset);
+        parts.at(-1).waitingFrom=reset.from;
+        return parts;
+      }
+      // Never bypass a real revision or out-of-order cutoff at the join.
+      const next=rows.slice(i);
+      if(next.some(p=>!matches(p) || p.asOf<=old.asOf || p.at<reset.from))continue;
+      const split=next.findIndex(p=>p.asOf>reset.through || p.cycle!==null);
+      // A later batch may still close before the last old balance query.
+      // Its time is unambiguous, so normal old-cycle revision rules apply.
+      const prior=rows.slice(0,i).concat(next.slice(0,split<0?next.length:split)
+        .map(p=>({...p,cycle:old.cycle})));
+      if(split<0) {
+        add(prior,{...active,cycle:old.cycle},reset);
+        parts.at(-1).waitingFrom=reset.from;
+        return parts;
+      }
+      const fresh=next.slice(split);
+      const known=fresh.find(p=>p.cycle!==null);
+      if((known && Math.abs(known.cycle-reset.cycle)>resetDrift) ||
+         fresh.some(p=>p.asOf<=reset.through))continue;
+      add(prior,prior.at(-1),reset);
+      from=reset.from;
+      // A cutoff inside the query gap cannot serve as a new opening.
+      rows=fresh.map(p=>p.asOf<from?{...p,cycle:null}:p);
+    }
+    if(!parts.length)return single;
+    add(rows,active);
+    if(gapAfter!=null)parts.at(-1).gapAfter=gapAfter;
+    return parts;
   }
 
   // Task boundaries have a longer horizon. A quiet or disconnected client
@@ -366,22 +465,26 @@ export class ActualUsage {
 
   summary(source,turns=[],totals=new Map()) {
     const p = this.active.get(source);
-    const list = this.readings(source);
-    const last = p && list.findLast(r=>r.scope===p.scope && r.status==='available');
-    const historical = !!p?.cycle && turns.length>0 && turns.every(t=>t.end!=null && t.end < p.cycle-7*day);
     const intervals = this.timeRanges(source,turns,totals);
     // Only compare completed, disjoint groups with a fully settled estimate.
-    const pairs=[...totals.values()].filter(g=>g.count && valid(g.estimate.percent) && !g.estimate.pending);
+    const pairs=[...totals.values()].filter(g=>g.count && !g.unconfirmed && valid(g.estimate.percent) && !g.estimate.pending);
     const comparison=!p || !pairs.length ? null : {
       count:pairs.length,actual:pairs.reduce((s,g)=>s+g.actual,0),
       estimate:pairs.reduce((s,g)=>s+g.estimate.percent,0)
     };
+    return {...this.readingSummary(source,turns),intervals,comparison};
+  }
+
+  readingSummary(source,turns) {
+    const p=this.active.get(source);
+    const last=p && this.readings(source).findLast(r=>r.scope===p.scope && r.status==='available');
+    const historical=!!p?.cycle && turns.length>0 && turns.every(t=>t.end!=null && t.end < p.cycle-7*day);
     return {enabled:this.enabled, status:p?.stale?'error':p?.status ?? this.status, asOf:p?.asOf ?? null,
       ...(p?.stale?{cachedStatus:p.status}:{}),
       ...(p?.sessionReading?{sessionReading:p.sessionReading}:{}),
       percent:p?.percent ?? null, grouped:p?.grouped ?? false, fetchedAt:p?.failedAt ?? p?.at ?? null,
       validAt:last?.asOf ?? null, lastPercent:last?.percent ?? null, stale:!!p?.stale, provisional:!!p?.provisional,
-      historical,intervals,comparison,revised:!!p && this.revisions.get(source)>=0};
+      historical,revised:!!p && this.revisions.get(source)>=0};
   }
 
   // Keep older partial groups only through an observed, unchanged bridge.
@@ -460,7 +563,7 @@ export class ActualUsage {
       if (work.some(t=>overlaps(t,oppositeStart,oppositeEnd))) continue;
       const members=work.filter(t=>overlaps(t,fromAt,toAt));
       if (!members.length || members.some(t=>t.unlinked || totals.has(t.key) ||
-          !['completed','terminated'].includes(t.status) || t.start<fromAt ||
+          !closedForUsage(t) || t.start<fromAt ||
           t.end==null || t.end>toAt || t.start<latest.createdAt)) continue;
       if (summary.intervals.some(i=>i.fromAt<toAt && i.toAt>fromAt)) continue;
       const direction=reverse?'reverse':'forward';
@@ -530,7 +633,7 @@ export class ActualUsage {
       }
       if (totals?.has(t.key)) return null;
       if (t.start < fromAt || t.end == null || t.end > toAt ||
-          !['completed','terminated'].includes(t.status)) {
+          !closedForUsage(t)) {
         excluded++;
         continue;
       }
@@ -604,7 +707,7 @@ export class ActualUsage {
           if (!anchor || (turn.end ?? Infinity) >= (anchor.end ?? Infinity)) anchor = turn;
         }
         if (anchor && (anchor.end ?? Infinity) > asOf) continue;
-        if (opening !== null && anchor && members.every(t => !t.internal && ['completed','terminated'].includes(t.status))) {
+        if (opening !== null && anchor && members.every(t => !t.internal && closedForUsage(t))) {
           const diff = this.difference(source,members[0].start,anchor.end);
           if (diff.status === 'available' && diff.fromAt === opening && diff.toAt === asOf) {
             // Only the last completed turn owns the totals. The other rows carry a
@@ -616,7 +719,8 @@ export class ActualUsage {
               if (member !== owner) totals.set(member.key,{anchorId:owner.key});
             }
             totals.set(owner.key,{anchorId:owner.key,count:members.length,fromAt:opening,toAt:asOf,
-              actual:diff.percent,estimate:intervalEstimate(members,estimates)});
+              actual:diff.percent,estimate:intervalEstimate(members,estimates),
+              ...(members.some(t=>t.status==='ended')?{unconfirmed:true}:{})});
           }
         }
         opening = asOf;

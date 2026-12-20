@@ -1,5 +1,23 @@
 # Changelog / 更新记录
 
+## v0.1.15 — 2026-12-20
+
+### What's new
+
+- **See when GPT-6.3 Astra is using Persistent mode.** The task row shows **Persistent（∞）** when the logs confirm this mode. Expand the task to see each step’s recorded reasoning level. If a step has no recorded level, hover over **∞** for an explanation.
+- **New “Posting” status for weekly usage.** Weekly usage, estimates and token counts for related turns stay visible until the whole group expires.
+- Further improved quota calculations.
+- Fixed incorrect reasoning levels and missing weekly usage totals in some cases.
+
+---
+
+### 更新内容
+
+- **支持识别 GPT-6.3 Astra 的 Persistent 模式。** 日志确认后，主任务行显示 **Persistent（∞）**。展开任务可查看每一步的推理等级。未记录等级的步骤显示 **∞**，悬停可查看说明。
+- **实际周耗新增「入账中」状态。** 相关轮次的周耗、预估和 Token 明细按组保留，到期后整组隐藏。
+- 进一步优化额度计算逻辑。
+- 修复了部分推理等级显示错误、周耗合计缺失等问题。
+
 ## v0.1.14 — 2026-12-18
 
 ### What's new

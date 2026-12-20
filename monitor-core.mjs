@@ -4,7 +4,7 @@ import {StringDecoder} from 'node:string_decoder';
 
 const timestamp=value=>{if(typeof value==='number')return value<1e12?value*1000:value;const n=Date.parse(value);return Number.isFinite(n)?n:null;};
 export function blankState(id=''){
- return {id,title:'Codex 会话',cwd:'',model:'',effort:'',turnId:null,recordedModel:null,childStarts:[],taskTitle:null,status:'unknown',terminationCode:null,terminationReason:null,terminationAt:null,startedAt:null,endedAt:null,firstReplyAt:null,lastActivityAt:null,lastAction:'尚未读取到活动',pending:[],lastTool:null,plan:[],retries:0,failures:0,fallbacks:0,requestBytes:null,events:[],readError:null,dbError:null};
+ return {id,title:'Codex 会话',cwd:'',model:'',effort:'',reasoningMode:null,reasoningEffort:null,turnId:null,recordedModel:null,childStarts:[],taskTitle:null,status:'unknown',terminationCode:null,terminationReason:null,terminationAt:null,startedAt:null,endedAt:null,firstReplyAt:null,lastActivityAt:null,lastAction:'尚未读取到活动',pending:[],lastTool:null,plan:[],retries:0,failures:0,fallbacks:0,requestBytes:null,events:[],readError:null,dbError:null};
 }
 function activity(s,at,label){
  if(at>=(s.lastActivityAt||0))s.lastAction=label;
@@ -33,11 +33,12 @@ function modelEvent(s,id,at,source){
   if(!existing.sources.includes(source))existing.sources.push(source);
   // A session timestamp is more precise than the second-resolution SQL log.
   if(source==='response'&&!existing.fromResponse){existing.at=at;existing.fromResponse=true;s.events.sort((a,b)=>a.at-b.at);}
-  return;
+  return existing;
  }
  const event={key,at,label:'收到模型处理事件',kind:'activity',durationMs:null,sources:[source],fromResponse:source==='response'};
  if(itemId)event.itemId=itemId;
  s.events.push(event);s.events.sort((a,b)=>a.at-b.at);activity(s,at,event.label);
+ return event;
 }
 function references(payload={},item={},metadata={}){
  metadata=metadata||{};
@@ -51,29 +52,31 @@ function completeItem(s,p,item,at,name,kind,duration,startedAt,endedAt,metadata)
  if(finishCall(s,id,at,'已结束',kind)){
   const event=s.events.find(entry=>entry.key==='call:'+callId);
   if(event)Object.assign(event,references(p,item,metadata),identifier(item.id)?{itemId:item.id}:{},kind==='warning'||item.status==='failed'?{status:'failed'}:{});
-  if(s.lastTool&&event?.status==='failed')s.lastTool.status='failed';return;
+  if(s.lastTool&&event?.status==='failed')s.lastTool.status='failed';return event;
  }
  const itemId=identifier(item.id),key=itemId?'item:'+itemId:null;
  let event=key?s.events.find(entry=>entry.key===key):null;
- if(event){Object.assign(event,references(p,item,metadata));return;}
+ if(event){Object.assign(event,references(p,item,metadata));return event;}
  if(key){event={key,itemId,at,label:name+'已结束',kind,durationMs:duration};s.events.push(event);s.events.sort((a,b)=>a.at-b.at);activity(s,at,event.label);}
  else event=addEvent(s,at,name+'已结束',kind,duration);
  Object.assign(event,{operation:true,toolLabel:name,status:kind==='warning'||item.status==='failed'?'failed':'returned',startedAt,endedAt},references(p,item,metadata));
  const explicitCall=identifier(p.call_id??item.call_id);if(explicitCall)event.callId=explicitCall;
  s.lastTool={label:name,durationMs:duration,at,status:item.status||'completed'};
+ return event;
 }
 
 function beginCall(s,p,at,metadata){
  const id=p.call_id??p.id,label=labelFor(p.name);
  if(id===undefined||id===null||id===''){
-  const event=addEvent(s,at,label+'（调用标识缺失）','tool');Object.assign(event,{operation:true,status:'unknown'});return;
+  const event=addEvent(s,at,label+'（调用标识缺失）','tool');Object.assign(event,{operation:true,status:'unknown'});return event;
  }
  const callId=String(id),key='call:'+callId;
- const existing=s.events.find(e=>e.key===key);if(existing){Object.assign(existing,references(p,{},metadata));return;}
+ const existing=s.events.find(e=>e.key===key);if(existing){Object.assign(existing,references(p,{},metadata));return existing;}
  const event={key,callId,at,startedAt:at,endedAt:null,toolLabel:label,label:label+'（运行中）',kind:'tool',operation:true,status:'running',durationMs:null,...references(p,{},metadata)};
  if(/(?:^|\.)spawn_agent$/.test(p.name||''))event.spawnsAgent=true;
  if(p.name==='exec')event.codeMode=true;
  s.events.push(event);s.events.sort((a,b)=>a.at-b.at);s.pending.push({id:callId,label,startedAt:at,eventKey:key});activity(s,at,event.label);
+ return event;
 }
 function finishCall(s,id,at,suffix='已返回',kind='tool'){
  if(id===undefined||id===null)return false;
@@ -134,9 +137,54 @@ function labelFor(name=''){
  if(/read_file/i.test(name))return '读取文件';
  return `工具 ${String(name).replace(/[^\w.:-]/g,'').slice(0,70)||'调用'}`;
 }
-function start(s,p,at){
- const keep={id:s.id,title:s.title,cwd:s.cwd,model:s.model,effort:s.effort};
+// Air writes the new thread settings immediately before task_started. Keep
+// only that selection for one record, never the settings object or prompt.
+const nextSettings=new WeakMap();
+function normalizeLevel(level){
+ return typeof level==='string'&&/^(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i.test(level)?level.toLowerCase():null;
+}
+function levelOf(p){return normalizeLevel(p?.effort||p?.reasoning_effort||p?.reasoning?.effort);}
+function selection(p){
+ const model=p?.model||p?.collaboration_mode?.settings?.model;
+ const level=levelOf(p)||normalizeLevel(p?.collaboration_mode?.settings?.reasoning_effort);
+ return {model:typeof model==='string'?model:'',level};
+}
+function recordSelection(s,{model,level},source){
+ const changed=model&&s.model&&model!==s.model;
+ if(model)s.model=model;
+ // A fixed request or a repeated context within a Persistent turn does
+ // not change the turn mode. An initial settings hint can be corrected.
+ const persistent=s.reasoningMode==='persistent'&&s.recordedModel?.source!=='settings';
+ if(!persistent&&(level||changed)){
+  s.reasoningMode=level==='persistent'?'persistent':level?'fixed':null;
+  s.reasoningEffort=s.reasoningMode==='fixed'?level:null;
+ }
+ s.effort=s.reasoningEffort||''; // compatibility for fixed-effort clients
+ s.recordedModel={name:s.model,effort:s.effort,source:level||changed?source:s.recordedModel?.source};
+}
+function recordStep(event,...sources){
+ if(!event||event.reasoningEffort)return;
+ for(const source of sources){
+  const level=levelOf(source);
+  if(level&&level!=='persistent'){event.reasoningEffort=level;return;}
+ }
+}
+// A streamed item may arrive through JSONL and the trace in either order.
+// Keep the response item id separate from tool-parent links in the UI.
+function responseStep(event,p,metadata){
+ if(!event)return;
+ const id=identifier(p.id);
+ if(id&&!event.itemId&&!event.modelItemId)event.modelItemId=id;
+ recordStep(event,p,metadata);
+}
+function start(s,p,at,settings){
+ const keep={id:s.id,title:s.title,cwd:s.cwd};
  Object.assign(s,blankState(s.id),keep,{turnId:p.turn_id||p.turnId||null,status:'running',startedAt:at});
+ // Unkeyed settings must be adjacent and part of this start, not an
+ // idle thread's last saved preference. Allow second-resolution logs.
+ if(settings&&(settings.turnId?settings.turnId===s.turnId:at>=settings.at&&at-settings.at<=1000)){
+  recordSelection(s,settings,'settings');
+ }
  addEvent(s,at,'任务已记录','start');
 }
 function plan(s,list){if(Array.isArray(list))s.plan=list.slice(0,30).map(x=>({step:String(x.step||x.content||'任务步骤').slice(0,180),status:/completed/.test(x.status)?'completed':/in.?progress/i.test(x.status)?'inProgress':'pending'}));}
@@ -174,6 +222,8 @@ export function inheritedStart(p,forkCreatedAt){
 }
 export function reduceRecord(s,r){
  const p=r.payload||{},recordAt=timestamp(r.timestamp),at=Number.isFinite(recordAt)?recordAt:Date.now();
+ const settings=nextSettings.get(s);
+ if(settings)nextSettings.delete(s);
  if(r.type==='session_meta'){
   // A fork can replay its parent's session header after its own.
   const id=p.id||p.session_id;
@@ -181,14 +231,37 @@ export function reduceRecord(s,r){
   s.id=id||s.id;s.cwd=p.cwd||'';return;
  }
  if(r.type==='turn_context'){
-  const effort=p.effort||p.collaboration_mode?.settings?.reasoning_effort;
-  if(p.model&&(!p.turn_id||p.turn_id===s.turnId))s.recordedModel={name:p.model,effort:effort||''};
-  s.model=p.model||s.model;s.effort=effort||s.effort;return;
+  if(p.thread_id&&s.id&&p.thread_id!==s.id)return;
+  if(p.turn_id&&p.turn_id!==s.turnId){
+   // Accept a context before its start only for that exact turn.
+   nextSettings.set(s,{...selection(p),turnId:p.turn_id});
+   if(s.turnId)return;
+  }
+  if(!p.turn_id&&s.startedAt&&at<s.startedAt)return;
+  recordSelection(s,selection(p),'context');return;
+ }
+ if(r.type==='world_state'){
+  // Ordinary snapshots can contain an empty persistent_mode or a reset
+  // with null fields. Never inspect the contents of the instructions.
+  const state=p.state;
+  if(s.status==='running'&&at>=s.startedAt&&(!p.turn_id||p.turn_id===s.turnId)&&(!p.thread_id||p.thread_id===s.id)&&
+     typeof state?.persistent_mode?.instructions==='string'&&state.persistent_mode.instructions.length>0&&
+     typeof state.persistent_turn_budget?.deadline==='string'&&state.persistent_turn_budget.deadline.length>0){
+   recordSelection(s,{level:'persistent'},'world');
+  }
+  return;
  }
  if(r.type==='event_msg'){
+  if(p.type==='thread_settings_applied'){
+   if(!p.thread_settings||p.thread_id&&s.id&&p.thread_id!==s.id)return;
+   const profile=selection(p.thread_settings);
+   if(s.status!=='running'||p.turn_id&&p.turn_id!==s.turnId)nextSettings.set(s,{...profile,turnId:p.turn_id,at});
+   else if(!s.reasoningMode&&(p.turn_id||s.events.length===1&&at>=s.startedAt&&at-s.startedAt<=1000))recordSelection(s,profile,'settings');
+   return;
+  }
   // Prefer event timestamps: payload task boundaries may be rounded to seconds.
   const change=taskTransition(s,p,recordAt);
-  if(change?.status==='running'){start(s,p,change.startedAt??at);return;}
+  if(change?.status==='running'){start(s,p,change.startedAt??at,settings);return;}
   if(change){
    if(!s.startedAt)s.startedAt=change.startedAt;
    const cause=change.status==='terminated'?{code:change.terminationCode,reason:change.terminationReason}:null;
@@ -209,33 +282,45 @@ export function reduceRecord(s,r){
      else if(!known.callId)known.callId=callId;
     }
    }
+   let step;
    if(type==='usermessage')userTitle(s,item.content);
-   else if(type==='reasoning')modelEvent(s,item.id,at,'item');
+   else if(type==='reasoning')step=modelEvent(s,item.id,at,'item');
    else if(type==='commandexecution'||type==='mcptoolcall'||type==='filechange'){
     const name=type==='commandexecution'?'本地命令':type==='filechange'?'修改文件':labelFor(item.tool||item.name||'MCP');
     const kind=item.exit_code&&item.exit_code!==0?'warning':'tool';
-    completeItem(s,p,item,at,name,kind,duration,startedAt,endedAt,r.metadata);
-   }else if(type==='extension'&&/web|search/i.test(item.kind||'')){completeItem(s,p,item,at,'检索资料','tool',duration,startedAt,endedAt,r.metadata);}
+    step=completeItem(s,p,item,at,name,kind,duration,startedAt,endedAt,r.metadata);
+   }else if(type==='extension'&&/web|search/i.test(item.kind||'')){step=completeItem(s,p,item,at,'检索资料','tool',duration,startedAt,endedAt,r.metadata);}
+   if(!p.thread_id||!s.id||p.thread_id===s.id)recordStep(step,item,p,r.metadata);
    return;
   }
   return;
  }
  if(r.type!=='response_item')return;
  if(s.startedAt&&at<s.startedAt)return;
+ // Wire aliases (Persistent -> disabled, Ultra -> xhigh) cannot identify
+ // a selected mode or the effort of any particular subsequent item.
+ if(p.type==='configuration_update')return;
  if(p.type==='agent_message'){
   const turn=p.internal_chat_message_metadata_passthrough?.turn_id;
   if(!turn||turn===s.turnId)receivedAgentMessage(s,p,recordAt,r.ordinal);
   return;
  }
  if(p.type==='message'&&p.role==='user'){userTitle(s,p.content);return;}
+ const stepTurn=p.turn_id||p.internal_chat_message_metadata_passthrough?.turn_id;
+ const ownStep=(!stepTurn||stepTurn===s.turnId)&&(!p.thread_id||!s.id||p.thread_id===s.id);
  if(p.type==='message'&&p.role==='assistant'){
   if(!s.firstReplyAt)s.firstReplyAt=at;
-  addEvent(s,at,p.phase==='final_answer'||p.channel==='final'?'收到最终回复':'收到工作进度');return;
+  const event=addEvent(s,at,p.phase==='final_answer'||p.channel==='final'?'收到最终回复':'收到工作进度');
+  if(ownStep)responseStep(event,p,r.metadata);return;
  }
- if(p.type==='reasoning'){modelEvent(s,p.id,at,'response');return;}
+ if(p.type==='reasoning'){
+  const event=modelEvent(s,p.id,at,'response');
+  if(ownStep)responseStep(event,p,r.metadata);return;
+ }
  if(p.type==='function_call'||p.type==='custom_tool_call'){
   if(/update_plan$/.test(p.name||'')){try{plan(s,JSON.parse(p.arguments||p.input||'{}').plan);}catch{} }
-  beginCall(s,p,at,r.metadata);return;
+  const event=beginCall(s,p,at,r.metadata);
+  if(ownStep)responseStep(event,p,r.metadata);return;
  }
  if(p.type==='function_call_output'||p.type==='custom_tool_call_output'){
   if(finishCall(s,p.call_id,at)){const event=s.events.find(entry=>entry.key==='call:'+String(p.call_id));if(event)Object.assign(event,references(p,{},r.metadata));}
@@ -287,6 +372,23 @@ function markHostInterrupted(s,host,at){
  if(!s.lastTool||at>=s.lastTool.at)s.lastTool={label:event.toolLabel,durationMs:null,at,status:'unknown'};
  activity(s,at,event.label);
 }
+function streamSelection(s,body){
+ // For a long turn the initial JSONL tail can start after turn_context.
+ // Trust only a matching runtime span, never unscoped text or tool output.
+ const span=body.match(/\bturn\{otel\.name="session_task\.turn" thread\.id=([\w.:-]+) turn\.id=([\w.:-]+) model=([\w.:-]+) codex\.turn\.reasoning_effort=([\w-]+)\}/);
+ if(!span||span[1]!==s.id||span[2]!==s.turnId||s.model&&span[3]!==s.model)return;
+ const level=normalizeLevel(span[4]);
+ if(level&&!s.reasoningMode)recordSelection(s,{model:span[3],level},'trace');
+ if(s.reasoningMode!=='persistent'||level!=='persistent')return;
+ const request=body.match(/:handle_responses\{codex\.request\.reasoning_effort=([\w-]+)\b/);
+ const effort=normalizeLevel(request?.[1]);
+ if(!effort||effort==='persistent')return;
+ const id=body.match(/Output item item_type="\w+" item_id="([\w.:-]+)"/)?.[1];
+ if(!id)return;
+ const event=s.events.find(e=>e.modelItemId===id||e.itemId===id);
+ if(!event)return false; // SessionTail retries a trace that precedes its JSONL item.
+ recordStep(event,{effort});
+}
 export function reduceLog(s,row){
  const at=logTimestamp(row);if(!Number.isFinite(at)||s.startedAt&&at+logResolution(row)<s.startedAt)return;
  if(s.endedAt&&at>s.endedAt)return;
@@ -312,6 +414,7 @@ export function reduceLog(s,row){
   addEvent(s,at,'模型请求体已准备；传输进度未知','request');
  }else if(/Request completed.*\/responses.*status=200/.test(body))addEvent(s,at,'模型接口已返回响应头','response');
  else if(/Output item item_type="reasoning"/.test(body))modelEvent(s,body.match(/item_id="([\w.:-]+)"/)?.[1],at,'log');
+ if(row.target==='codex_core::stream_events_utils'&&body.includes('Output item item_type='))return streamSelection(s,body);
 }
 
 export class SessionTail{
@@ -328,7 +431,9 @@ export class SessionTail{
    if(candidates.length===1){
     const host=interruptedHost(row),state=candidates[0];
     // SQL may be written before the matching JSONL call has been consumed.
-    if(!host||state.status!=='running'||state.events.some(event=>event.callId===host.callId)){reduceLog(state,row);return true;}
+    if(!host||state.status!=='running'||state.events.some(event=>event.callId===host.callId)){
+     if(reduceLog(state,row)!==false)return true;
+    }
    }
   if(queue){
    this.pendingLogs.set(row.id,{row,receivedAt:Date.now()});
@@ -350,7 +455,7 @@ export class SessionTail{
   }
   if(this.inherited)return;
   const sourceTurn=record.type==='response_item'&&p.type==='agent_message'
-   ?p.internal_chat_message_metadata_passthrough?.turn_id:record.type==='event_msg'?p.turn_id:null;
+   ?p.internal_chat_message_metadata_passthrough?.turn_id:record.type==='event_msg'||record.type==='turn_context'?p.turn_id:null;
   if(sourceTurn&&sourceTurn!==this.state.turnId&&p.type!=='task_started'&&this.turns.has(sourceTurn)){
    reduceRecord(this.turns.get(sourceTurn),record);return;
   }
@@ -369,7 +474,7 @@ export class SessionTail{
  poll(boundary){
   try{
    const size=fs.statSync(this.file).size;
-    if(size<this.offset){const keep={id:this.state.id,title:this.state.title};Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.inherited=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
+    if(size<this.offset){const keep={id:this.state.id,title:this.state.title};nextSettings.delete(this.state);Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.inherited=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
    if(!this.initialized){this.offset=this.fromStart?0:Math.max(0,size-8*1024*1024);this.dropping=this.offset>0;this.initialized=true;}
    if(size>this.offset){const fd=fs.openSync(this.file,'r');try{let budget=12*1024*1024;while(this.offset<size&&budget>0){const b=Buffer.alloc(Math.min(1024*1024,size-this.offset,budget));const n=fs.readSync(fd,b,0,b.length,this.offset);if(!n)break;this.offset+=n;budget-=n;this.consume(this.decoder.write(b.subarray(0,n)));}}finally{fs.closeSync(fd);}}
    // The tail can contain a delayed end for A without either A's or B's

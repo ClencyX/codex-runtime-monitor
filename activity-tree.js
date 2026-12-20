@@ -1,10 +1,31 @@
 (function(root){
  'use strict';
  const at=node=>Number.isFinite(node.event.startedAt)?node.event.startedAt:node.event.at;
+ // Old windows stored the selected mode in effort. It only describes
+ // the task header, never an individual operation.
+ const isPersistent=state=>state.reasoningMode==='persistent'||(state.reasoningMode===undefined&&state.effort==='persistent');
+ function fixedLevel(value){
+  const level=value.reasoningMode===undefined?value.effort:value.reasoningEffort;
+  return level&&level!=='disabled'&&level!=='persistent'?level:null;
+ }
+ const stepNames={none:'None',minimal:'Minimal',low:'Low',medium:'Medium',high:'High',xhigh:'XHigh',max:'Max',ultra:'Ultra'};
+ function modelDisplay(value,t=text=>text){
+  const persistent=isPersistent(value);
+  const model=persistent&&value.model==='gpt-6.3-astra'?'GPT-6.3 Astra':value.model;
+  const step=persistent&&value.event&&!value.event.groupRoot;
+  const effort=step&&stepNames[value.reasoningEffort];
+  const level=persistent?(step?effort||'∞':'Persistent（∞）'):
+   fixedLevel(value)||(model&&value.reasoningMode===null?t('未记录'):'');
+  const label=[model,level].filter(Boolean).join(' · ')||(value.isWorkAgent?t('模型未知'):'—');
+  return {label,title:step&&!effort?t('该步骤属于 Persistent 持续推理任务，日志未提供具体推理等级。'):label};
+ }
+ const modelLabel=(value,t)=>modelDisplay(value,t).label;
  function buildTree(state,order='desc'){
   const nodes=new Map(),events=state?.events||[];
   const start=state?.turnId&&events.find(event=>event.kind==='start');
   const rootKey=start?.key;
+  const persistent=isPersistent(state);
+  const fixed=persistent?null:fixedLevel(state);
   for(let index=0;index<events.length;index++){
    const original=events[index];if(nodes.has(original.key))continue;
    let event=original;
@@ -13,7 +34,10 @@
     const title=state.taskTitle||'任务：提问内容未获取...';
      event={...original,groupRoot:true,operation:true,toolLabel:title,label:title,taskStatus:state.unconfirmed?'unconfirmed':state.status,terminationReason:state.terminationReason,status:running?'running':state.status==='terminated'?'terminated':state.status==='failed'?'failed':ended?'returned':'unknown',startedAt:began?state.startedAt:null,endedAt:ended?state.endedAt:null,durationMs:!running&&ended&&began&&state.endedAt>=state.startedAt?state.endedAt-state.startedAt:null};
    }
-   nodes.set(event.key,{event,index,model:state.model||'',isWorkAgent:Boolean(state.isWorkAgent),effort:state.effort||'',parent:null,children:[],childCount:0,descendantRecords:0,runningChildren:0,runningCount:0,operationCount:0,groupRunning:false});
+   const reasoningEffort=event.groupRoot?fixed:event.reasoningEffort||fixed;
+   nodes.set(event.key,{event,index,model:state.model||'',isWorkAgent:Boolean(state.isWorkAgent),
+    reasoningMode:persistent?'persistent':fixed?'fixed':null,reasoningEffort,effort:reasoningEffort||'',
+    parent:null,children:[],childCount:0,descendantRecords:0,runningChildren:0,runningCount:0,operationCount:0,groupRunning:false});
   }
   const calls=new Map(),items=new Map();
   function unique(map,id,node){if(!id)return;if(map.has(id))map.set(id,null);else map.set(id,node);}
@@ -88,8 +112,10 @@
    const prefix=(turn.id||'')+':'+(turn.turnId||turn.startedAt||'unknown')+':';
    const historical=Boolean(latestTurnId && turn.turnId && turn.turnId!==latestTurnId);
    const events=(turn.events||[]).map(event=>({...event,key:prefix+event.key}));
-   // A truncated older log can have records but no opening event. Keep it foldable.
-   const needsHeader=historical && events.length>0 && !events.some(event=>event.kind==='start');
+   // The recovered turn boundary also gives long Persistent tasks a
+   // header when the opening event has rolled out of the initial tail.
+   const recovered=isPersistent(turn)&&turn.turnId&&Number.isFinite(turn.startedAt);
+   const needsHeader=(historical||recovered)&&events.length>0&&!events.some(event=>event.kind==='start');
    if(needsHeader)events.unshift({key:prefix+'history-header',kind:'start',at:turn.startedAt??events[0].at});
    const tree=buildTree({...turn,events},order);
    if(needsHeader)tree.eventCount--;
@@ -126,7 +152,14 @@
     const key=turn.turnId||'unknown',old=byId.get(key);
     const authoritativeEnd=(turn.events||[]).some(event=>event.turnEnd);
     const oldEvents=(old?.events||[]).filter(event=>!authoritativeEnd||!event.turnEnd&&!(['completed','cancelled','failed'].includes(event.kind)&&/^(?:本轮)?任务(?:已完成|已取消|失败)$/.test(event.label)));
-    const events=[...new Map([...oldEvents,...(turn.events||[])].map(event=>[event.key,event])).values()];
+    const merged=new Map(oldEvents.map(e=>[e.key,e]));
+    for(const event of turn.events||[]){
+     const prior=turn.turnId&&merged.get(event.key);
+     // A shorter tail on reload may lack the original item's metadata.
+     merged.set(event.key,prior?.reasoningEffort&&!event.reasoningEffort?
+      {...event,reasoningEffort:prior.reasoningEffort}:event);
+    }
+    const events=[...merged.values()];
     byId.set(key,{...old,...turn,unconfirmed:false,taskTitle:turn.taskTitle||old?.taskTitle,startedAt:turn.startedAt??old?.startedAt,events});
    }
    for(const [key,turn] of byId){
@@ -141,5 +174,5 @@
    return this.sessions[id];
   }
  }
- root.CodexMonitorActivity=Object.freeze({buildTree,buildTimeline,visibleRows,branchFor,formatDuration,liveDuration,WindowHistory});
+ root.CodexMonitorActivity=Object.freeze({buildTree,buildTimeline,visibleRows,branchFor,formatDuration,liveDuration,modelLabel,modelDisplay,WindowHistory});
 })(globalThis);

@@ -30,6 +30,12 @@
   if(official.historical&&Number.isFinite(official.percent))parts.push(t('历史累计，未计入本周新增'));
   if(official.provisional)parts.push(t('暂缺周额度周期，未参与结算'));
   if(official.asOf)parts.push(t('本批统计截至')+' '+date(official.asOf));
+  const quiet=official.quiet;
+  if(quiet?.tier===0)parts.push(t('本批尚未静置满 6 小时，不参与精确结算'));
+  if(quiet?.tier===1)parts.push(t('本批已静置满 6 小时，仍可能补录'));
+  if(quiet?.tier===2)parts.push(t('本批已静置满 8 小时或经后续同范围读数确认'));
+  if(quiet?.settledAsOf && quiet.settledAsOf!==official.asOf)
+   parts.push(t('结算依据截至')+' '+date(quiet.settledAsOf));
   if(official.validAt && (official.validAt!==official.asOf || state!=='available'))parts.push(t('最近有效截至')+' '+date(official.validAt));
   if(official.fetchedAt)parts.push(t(official.stale?'刷新失败时间':'本次查询')+' '+date(official.fetchedAt));
   return parts.join(' · ');
@@ -52,7 +58,7 @@
   if(ref.excluded)parts.push(t('另有 {n} 轮跨界或未确认').replace('{n}',ref.excluded));
   return parts.join(' · ');
  }
- const groupKey=row=>row?.weeklyComparison?.anchorId??row?.referenceAnchor;
+ const groupKey=row=>row?.weeklyComparison?.anchorId??row?.referenceAnchor??row?.weeklyActual?.anchorId;
  // Row spans cover only the rendered portion of a group, never a different session.
  function visibleSpan(records,i){
   const key=groupKey(records[i]);
@@ -110,7 +116,7 @@
   const total=group.estimate;
   const amount=total?.subtotal??total?.percent;
   const valid=Number.isFinite(amount)&&amount>=0&&!total.pending;
-  const knownOnly=total?.subtotal!=null||group.direction==='initial'||group.direction==='updated';
+  const knownOnly=total?.subtotal!=null||group.retained||group.direction==='initial'||group.direction==='updated';
   const coverage=knownOnly?estimateCoverage(total.known,group.count,total.incomplete,t):'';
   return {valid,amount,knownOnly,coverage,estimated:valid?'*'+format(amount):total?.pending?t('待结算'):'—'};
  }
@@ -118,7 +124,7 @@
  // subtotal to a full comparison or infer missing shares from visible rows.
  function postingNotice(group,format,t){
   const {estimate:e,actual,settledEstimate:settled}=group;
-  if(!(group.count>1)||group.direction==='reverse'||!Number.isFinite(actual)||actual<0)return null;
+  if(!(group.count>1)||group.retained||group.direction==='reverse'||!Number.isFinite(actual)||actual<0)return null;
   if(!settled&&(!e||e.pending||e.partial||e.incomplete))return null;
   const amount=settled?settled.percent:e.subtotal??e.percent;
   const count=settled?settled.count:e.known??group.count;
@@ -205,7 +211,7 @@
     const summary=ref?null:comparisonEstimate(group,format,t);
     const known=ref||summary.knownOnly;
     const estimated=ref?(Number.isFinite(ref.estimate)?'*'+format(ref.estimate):'—'):summary.estimated;
-    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t(group.historical?'历史窗口累计推算':group.basis==='window'?'窗口累计推算':'合计');
+    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t(group.retained?'历史累计':group.historical?'历史窗口累计推算':group.basis==='window'?'窗口累计推算':'合计');
     const labels=[t(known?'已知合计':'合计')+' '+estimated,label+' '+format(data.actual)];
     const start=cell.querySelector('.quota-total')||cell;
     const tips=start===cell?[labels[0],count+labels[1]]:[row.querySelector('.quota-sum-owner')?.title||labels[0],cell.title];
@@ -396,7 +402,12 @@
        estimate.title=range+'\n'+t(knownOnly?'已知合计':'预估合计')+' '+(valid?'*'+exact(amount):total?.pending?t('待结算'):t('数据不完整'))+'\n'+estimate.title;
        if(coverage)estimate.title=coverage+'\n'+estimate.title;
        actual.title=range+'\n'+t('实际合计')+' '+exact(group.actual);
-       if(updated && !windowTotal){
+       if(group.retained){
+        const badge=root.document.createElement('small');
+        badge.textContent=t('历史累计');
+        actual.appendChild(badge);
+        actual.title+='\n'+badge.textContent;
+       }else if(updated && !windowTotal){
         const badge=root.document.createElement('small');
         badge.textContent=t('合并推算');
         actual.appendChild(badge);
@@ -423,6 +434,15 @@
        actual.textContent=t('见合计');
        actual.title=t('合计见该区间最后一轮');
       }
+     }else if(reading?.reason==='posting'){
+      actual.rowSpan=span;
+      actual.className='quota-merged quota-reference';
+      // A lower bound must never round up or become a per-turn amount.
+      const floor=Math.floor(reading.lowerBound*100)/100;
+      actual.textContent=floor>0?t('入账中（≥{value}）').replace('{value}',officialPercent(floor)):t('入账中');
+      actual.title=t('共 {n} 轮').replace('{n}',reading.count)+' · '+
+       t('等待官方统计截至时间超过本组最后一轮结束时间至少 6 小时，暂不计入实际合计。');
+      if(floor>0)actual.title+='\n'+t('下界仅表示本组已观测到的合计，后续仍可能补录。');
      }else if(ref){
       actual.rowSpan=span;
       actual.className=ref.assigned?'quota-merged':'quota-merged quota-reference';
@@ -467,7 +487,14 @@
      if(!Number.isSafeInteger(value))td.title=t('本轮缺少 Token 记录');
      tr.appendChild(td);
     }
-    const note=root.document.createElement('td'),notes=[];if(row.status==='running')notes.push(t('进行中'));if(row.status==='unknown')notes.push(t('结束未确认'));if(row.status==='terminated')notes.push(t('任务终止'));if(row.overlap)notes.push(t('含并行使用'));if([row.fiveHour,row.weekly].some(v=>v?.notes?.length))notes.push('* '+t('仅含已观测时段'));if([row.fiveHour,row.weekly].some(v=>v?.reason&&!['unavailable','pending'].includes(v.reason)))notes.push(t('部分数据未知'));note.textContent=notes.join(' · ')||t('已观测');tr.appendChild(note);next.set(row.id,{signature,element:tr});return tr;
+    const note=root.document.createElement('td'),notes=[];
+    if(row.status==='running')notes.push(t('进行中'));
+    if(row.status==='unknown')notes.push(t(row.endInferred?'已结束（时间推定）':'结束未确认'));
+    if(row.status==='terminated')notes.push(t('任务终止'));
+    if(row.overlap)notes.push(t('含并行使用'));
+    if([row.fiveHour,row.weekly].some(v=>v?.notes?.length))notes.push('* '+t('仅含已观测时段'));
+    if([row.fiveHour,row.weekly].some(v=>v?.reason&&!['unavailable','pending'].includes(v.reason)))notes.push(t('部分数据未知'));
+    note.textContent=notes.join(' · ')||t('已观测');tr.appendChild(note);next.set(row.id,{signature,element:tr});return tr;
    });get('quota-history').replaceChildren(...rows);
    this.rowCache=next;
    if(anchor)view.scrollTop+=next.get(anchor).element.getBoundingClientRect().top-anchorTop;

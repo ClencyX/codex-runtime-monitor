@@ -88,6 +88,29 @@ export class QuotaJournal {
     } catch { this.error = true; }
   }
 
+  // Display-only data is not a stream of observations. Replace its bounded
+  // set atomically, without appending copies to the accounting journal.
+  readDisplay() {
+    try {
+      const file=path.join(this.dir,'display-groups.json');
+      if(fs.statSync(file).size>16*1024*1024)return [];
+      const groups=JSON.parse(fs.readFileSync(file,'utf8'));
+      return Array.isArray(groups)?groups:[];
+    } catch { return []; }
+  }
+
+  writeDisplay(groups) {
+    const file=path.join(this.dir,'display-groups.json');
+    try {
+      fs.writeFileSync(file+'.tmp',JSON.stringify(groups));
+      fs.renameSync(file+'.tmp',file);
+      this.displayError=false;
+    } catch {
+      // An unavailable presentation cache must not cancel verified charges.
+      this.displayError=true;
+    }
+  }
+
   append(at, record, now) {
     if (at < this.since || at < now-boundaryRetention) return;
     if(at<now-quotaRetention){

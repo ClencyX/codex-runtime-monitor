@@ -161,7 +161,9 @@ function updateEventRow(li,row,now){
  li.className=[event.kind==='warning'?'warning':'',running?'running':'',node.groupRunning?'group-running':''].filter(Boolean).join(' ');
  li.dataset.eventKey=event.key;li.dataset.depth=String(row.depth);li.dataset.parentKey=node.parent?.event.key||'';
  const [time,elapsed,stateCell,modelCell,label]=li.children;
- modelCell.textContent=[node.model,node.effort].filter(Boolean).join(' · ')||(node.isWorkAgent?t('模型未知'):'—');modelCell.title=modelCell.textContent;
+ const model=CodexMonitorActivity.modelDisplay(node,t);
+ modelCell.textContent=model.label;modelCell.title=model.title;
+ modelCell.classList.toggle('persistent-label',node.reasoningMode==='persistent');
  const began=event.operation?event.startedAt:event.at;
  time.dateTime=Number.isFinite(began)?new Date(began).toISOString():'';time.textContent=t(Number.isFinite(began)?new Date(began).toLocaleTimeString(I18n.locale(),{hour12:false}):'时间未知');
  const live=running&&online&&Number.isFinite(event.startedAt);
@@ -415,7 +417,7 @@ function render(){
  const now=Date.now()+offset,active=s.status==='running',end=s.endedAt||now;
  text('status',online?taskStatusText(s.status,s.terminationReason):'监控离线');$('status').className=`badge ${online?s.status:'unknown'}`;
  text('elapsed-label',active?'本轮已用时':s.status==='terminated'?'本轮终止前用时':s.status==='unknown'?'本轮耗时未知':'本轮总用时');text('elapsed',s.status==='terminated'&&!s.endedAt?'—':s.startedAt?duration(end-s.startedAt):'--:--');
- text('model',[s.model,s.effort].filter(Boolean).join(' · '));text('session-id',s.id.slice(0,8));text('last-action',active&&s.familyActivityName?s.familyActivityName+' · '+t('最近活动'):s.lastAction);
+ text('model',CodexMonitorActivity.modelLabel(s,t));text('session-id',s.id.slice(0,8));text('last-action',active&&s.familyActivityName?s.familyActivityName+' · '+t('最近活动'):s.lastAction);
  text('hero-note',active?'计时持续更新；实际内部处理状态以可观察事件为限。':s.status==='terminated'?(s.endedAt?'已记录终止事件，计时已停止。':'已被新一轮替代；未取得确切结束时间，耗时未知。'):s.status==='unknown'?'尚无完整任务起止记录，不能判断任务是否运行。':'已记录结束事件，计时已停止。');
  const recent=active?(s.familyActivityAt||s.lastActivityAt):s.lastActivityAt;
  const quiet=recent?Math.max(0,now-recent):null;text('quiet',duration(quiet));text('quiet-caption',active&&s.familyActivityName?s.familyActivityName:active?'距离最近一次可识别活动':'距最后活动；本轮已结束或状态未知');

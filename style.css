@@ -281,6 +281,7 @@ circle.traffic-upload{fill:var(--traffic-upload)}
 .timeline .event-duration,#tool-duration{white-space:pre}
 .timeline .event-duration{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .event-model{min-width:0;color:var(--muted);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.event-model.persistent-label{white-space:normal;word-break:keep-all;line-height:1.4}
 
 /* Compact timing overview: total on the left, two metrics stacked on the right. */
 .hero-summary{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;margin-top:14px;align-items:center}

@@ -220,6 +220,28 @@ function baseline(models,prior,current,previous) {
  return k;
 }
 
+const recordedEnd=t=>t.status==='completed'||t.status==='terminated';
+export const closedForUsage=t=>recordedEnd(t)||t.status==='ended';
+
+// A missing terminal event leaves the next start as an upper bound. Only a
+// recorded end of that successor confirms the handoff. Keep the journal,
+// observed balances and Token estimates on the original task and status.
+function inferTurnEnds(visible,parents,links,roots) {
+ const sources=new Set();
+ for(const t of visible)if(t.status==='unknown' && !parents.has(t.source))sources.add(t.source);
+ if(!sources.size)return;
+ const ordered=visible.filter(t=>sources.has(t.source)).sort((a,b)=>a.start-b.start);
+ const nextBySource=new Map();
+ for(let i=ordered.length-1;i>=0;i--){
+  const t=ordered[i], next=nextBySource.get(t.source);
+  nextBySource.set(t.source,t);
+  if(t.status!=='unknown' || !next || !recordedEnd(next) || !Number.isFinite(next.end) ||
+     next.end<next.start || t.start>=next.start || t.end!==next.start ||
+     t.tokenSample?.at>t.end || links.get(t.key)?.some(child=>!recordedEnd(child)||child.end==null))continue;
+  roots.set(t.key,{...roots.get(t.key),status:'ended'});
+ }
+}
+
 // The task log of a fork can replay completed parent turns with new timestamps.
 // Require provenance, never infer a copy from a short duration or missing tokens.
 export function turnIntervals(tasks, parents) {
@@ -259,6 +281,7 @@ export function turnIntervals(tasks, parents) {
   }
   roots.set(task.key,bounds);
  }
+ inferTurnEnds(visible,parents,links,roots);
  return {visible,links,roots,intervals:[...roots.values(),...orphans]};
 }
 

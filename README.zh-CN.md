@@ -14,7 +14,7 @@
 
 [查看完整窗口长图](docs/images/overview-zh.png) · [查看英文深色界面](docs/images/overview-en.png) · [了解周耗统计](#weekly-usage)
 
-*本文对应源码 v0.1.14。截图与动图由真实界面和合成数据生成，图中已开启可选的会话用量查询。顶部 Release 徽章显示 GitHub 最新正式版。*
+*本文对应源码 v0.1.15。截图与动图由真实界面和合成数据生成，图中已开启可选的会话用量查询。顶部 Release 徽章显示 GitHub 最新正式版。*
 
 ## 快速开始
 
@@ -125,7 +125,7 @@ node --disable-warning=ExperimentalWarning server.mjs --port 47832 --open
 | --- | --- |
 | 任务与活动 | 使用本地 JSONL 和只读 SQLite。活动记录受日志完整性和窗口历史限制。 |
 | 账户额度 | 读取本地快照，并通过已登录的 Codex 查询账户限额。`CODEX_MONITOR_CODEX_BIN` 可指定程序路径。设置 `CODEX_MONITOR_QUOTA_DISABLED=1` 可关闭主动额度查询，包括会话查询。 |
-| 会话用量 | 开启后才发送上述会话元数据。凭据仅在内存中使用。Codex 数据目录的 `cache/codex-runtime-monitor/quota-v2/` 保留约 8 天的额度读数和 Token 数量。为还原早期统计窗口，任务起止时间、状态及关联信息保留约 16 天。 |
+| 会话用量 | 开启后才发送上述会话元数据。凭据仅在内存中使用。Codex 数据目录的 `cache/codex-runtime-monitor/quota-v2/` 保留约 8 天的额度读数和 Token 样本，任务起止时间、状态及关联信息保留约 16 天。可核验的多轮结算组和表尾连续未归属的旧记录会整组保留已有明细，直到组内最后一轮结束满 8 天，最长保留 16 天。明细包括额度变化、预估和 Token 数量，结算组另存合计和核验信息。 |
 | 流量与更新 | 通过本机 Windows 端点和 Mihomo 命名管道匹配 TCP/UDP 流量。曲线最多保留 30 分钟，服务重启后重新采集。手动检查更新只请求 GitHub 公开发布信息。 |
 
 <details>

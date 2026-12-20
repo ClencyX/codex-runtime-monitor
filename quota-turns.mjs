@@ -1,7 +1,33 @@
 // Account observations for turns that started after this collector was enabled.
 export const boundaryAge = 180_000;
 export const endGrace = 12_000;
-const resetDrift = 10 * 60_000;
+export const resetDrift = 10 * 60_000;
+
+// An early weekly reset has no explicit event. Bracket it between queries
+// and require a separate confirmation. A moving renewal time is not a clock
+// for splitting turns, and neither logs nor an ordinary correction suffice.
+export function earlyWeeklyResets(samples) {
+  const changes=[];
+  let last, candidate;
+  for (const p of samples) {
+    if (p.origin!=='official') continue;
+    if (!p.available || !(p.resetAt>p.at) || last &&
+        (p.at<=last.at || Number.isFinite(p.requestedAt) && p.requestedAt<last.at)) {
+      last=candidate=null;
+      continue;
+    }
+    if (candidate && p.at-candidate.from<=boundaryAge &&
+        Math.abs(p.resetAt-candidate.cycle)<=resetDrift)changes.push(candidate);
+    candidate=null;
+    const start=p.resetAt-7*86400000;
+    if (last?.used>0 && p.used===0 && p.at-last.at<=boundaryAge && p.at<last.resetAt &&
+        p.resetAt>last.resetAt+resetDrift && start>=last.at-resetDrift && start<=p.at+resetDrift) {
+      candidate={oldCycle:last.resetAt,through:last.at,from:p.at,cycle:p.resetAt};
+    }
+    last=p;
+  }
+  return changes;
+}
 
 export function turnSeries(samples) {
   const points = [];

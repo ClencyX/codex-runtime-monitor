@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {QuotaLedger,QuotaMonitor} from './quota.mjs';
 import {ActualUsage,usagePoints,cacheScopes} from './quota-actual.mjs';
+import {earlyWeeklyResets} from './quota-turns.mjs';
 
 const a='11111111-1111-4111-8111-111111111111', b='22222222-2222-4222-8222-222222222222';
 const c='33333333-3333-4333-8333-333333333333', other='44444444-4444-4444-8444-444444444444';
@@ -27,7 +28,9 @@ function usage(...points){
  return u;
 }
 function ledger(){
- const l=new QuotaLedger({since:at(0),now,actualEnabled:true});
+ // These second-scale fixtures isolate the underlying solver, including
+ // clipped endpoints. The production delay is exercised in quota-quiet.
+ const l=new QuotaLedger({since:at(0),now,actualEnabled:true,quietMs:0});
  for(const [s,value] of [[1,0],[100,1]])l.addPoint('weekly',{at:at(s),origin:'official',available:true,used:value,resetAt:at(604800)});
  return l;
 }
@@ -349,6 +352,173 @@ for(const batch of [reading,partial]){
  });
 }
 
+const oldWeek=50000;
+const afterCard=60+width;
+function batchAt(s,value,fetched,cycle=afterCard,opts={}){
+ return reading(s,value,{fetchedAt:at(fetched),plan:{...limits,primary:{...limits.primary,resetsAt:at(cycle)/1000}},...opts});
+}
+const balance=(s,used,cycle=afterCard)=>({at:at(s),origin:'official',used,available:true,resetAt:at(cycle)});
+function cardLedger(){
+ const l=new QuotaLedger({since:at(0),now,actualEnabled:true,quietMs:1000});
+ log(l,a,'one',5,10,20);log(l,a,'two',12,16,30);log(l,a,'three',25,30,50);
+ for(const point of [balance(45,99,oldWeek),balance(60,0),balance(65,0,afterCard+3)])l.addPoint('weekly',point);
+ l.actual=usage(batchAt(20,2.5,21,oldWeek),batchAt(35,3.1,36,oldWeek),batchAt(40,4.1,42,oldWeek));
+ l.actual.complete.add(a);
+ return l;
+}
+test('an early reset needs nearby independent official observations and tolerates drift only once',()=>{
+ const old=balance(45,99,oldWeek),first=balance(60,0),second=balance(120,0,afterCard+60);
+ assert.deepEqual(earlyWeeklyResets([old,first,second,balance(170,0,afterCard+109),balance(230,1,afterCard+109)]),
+  [{oldCycle:at(oldWeek),through:at(45),from:at(60),cycle:at(afterCard)}]);
+ for(const sequence of [[old,first],[old,first,{...second,origin:'log'}],[old,first,{...second,requestedAt:at(59)}],
+  [old,first,balance(120,99,oldWeek)],[old,first,balance(400,0)],[old,balance(60,0,oldWeek),second],
+  [old,balance(60,1),second],[balance(45,99,60),first,second],[balance(-200,99,oldWeek),first,second],
+  [old,{...first,available:false},second],[old,{...first,origin:'log'},second]])
+  assert.deepEqual(earlyWeeklyResets(sequence),[]);
+});
+test('an identical delayed batch after reset preserves merged postings on refresh and verified cold replay',()=>{
+ const l=cardLedger(),q=()=>l.snapshot(now(),a), before=q();
+ assert.equal(before.turnTotals.actual,4.1);
+ const duplicate=batchAt(40,4.1,61);
+ assert.equal(duplicate.cycle,null);
+ const check=()=>{
+  const snapshot=q();
+  assert.deepEqual(snapshot.turnTotals,before.turnTotals);
+  assert.deepEqual(snapshot.rounds.map(r=>r.weeklyComparison),before.rounds.map(r=>r.weeklyComparison));
+  assert.equal(snapshot.official.asOf,at(40));
+  assert.equal(snapshot.official.historical,true);
+  assert.equal(snapshot.official.comparison,null);
+  assert.equal(snapshot.official.revised,false);
+ };
+ for(const fetched of [61,66,90]){
+  l.actual.update([batchAt(40,4.1,fetched)],now());
+  check();
+  assert.equal(q().official.fetchedAt,at(fetched));
+ }
+ const disk=structuredClone(l.actual.history.get(a));
+ assert.equal(disk.at(-1).cycle,null);
+ l.actual=new ActualUsage(true);
+ for(const p of disk)l.restore(p);
+ assert.equal(q().turnTotals.settled,0);
+ l.actual.complete.add(a);
+ l.actual.failed(new Map([[a,duplicate.scope]]),now());
+ check();
+ assert.equal(q().official.stale,true);
+ assert.equal(l.actual.history.get(a).at(-1).cycle,null);
+ l.actual.failed(new Map([[a,'other']]),now());
+ assert.equal(q().turnTotals.settled,0);
+});
+test('real corrections, scope changes and missing observations cannot masquerade as a repeated batch',()=>{
+ for(const p of [batchAt(40,4,61),batchAt(40,4.2,61),batchAt(38,4.1,61),
+   batchAt(40,4.1,61,afterCard,{status:'partial'}),{...batchAt(40,4.1,61),grouped:true}]){
+  const l=cardLedger();
+  l.actual.update([p],now());
+  const q=l.snapshot(now(),a);
+  assert.equal(q.official.revised,true);
+  assert.equal(q.turnTotals.settled,0);
+ }
+ for(const p of [batchAt(40,4.1,61,afterCard,{account:'other'}),batchAt(40,4.1,61,afterCard,{created:2}),
+  batchAt(40,null,61,afterCard,{status:'unavailable'}),{...batchAt(40,4.1,61),provisional:true}]){
+  const l=cardLedger();
+  l.actual.update([p],now());
+  assert.equal(l.actual.active.get(a).priorCycle,undefined);
+  assert.equal(l.snapshot(now(),a).turnTotals.settled,0);
+ }
+});
+test('early reset isolates later receipts, including a retained balance, late corrections and pagination',()=>{
+ for(const opening of [0,4.1]){
+  const l=cardLedger(),add=p=>l.actual.update([p],now()),snap=offset=>l.snapshot(now(),a,{offset,limit:1});
+  log(l,a,'new',80,85,100);
+  add(batchAt(40,4.1,61));
+  assert.equal(snap(0).rounds[0].weeklyActual.status,'pending');
+  add(batchAt(44,4.1,66));
+  assert.equal(snap(0).turnTotals.actual,4.1);
+  add(batchAt(70,opening,71,afterCard+3));
+  assert.equal(snap(0).turnTotals.actual,4.1);
+  add(batchAt(90,opening+.5,91,afterCard+3));
+  assert.ok(Math.abs(snap(0).turnTotals.actual-4.6)<1e-9);
+  add(batchAt(100,opening+.7,101,afterCard+3));
+  for(const offset of [0,1,3]){
+   const q=snap(offset);
+   assert.equal(q.turnTotals.settled,4);
+   assert.ok(Math.abs(q.turnTotals.actual-4.8)<1e-9);
+   assert.equal(q.official.table.count,1);
+   assert.ok(Math.abs(q.official.table.actual-.7)<1e-9);
+   if(offset===1)assert.equal(q.rounds[0].weeklyComparison.actual,4.1);
+   if(offset===3)assert.equal(q.roundPage.continuation.count,3);
+  }
+  add(batchAt(110,opening+.6,111,afterCard+3));
+  assert.equal(snap(0).official.revised,true);
+  assert.equal(snap(0).turnTotals.actual,4.1);
+ }
+});
+test('a turn crossing the uncertain reset interval gets neither a charge nor an artificial zero',()=>{
+ const l=cardLedger();
+ log(l,a,'crossing',47,64,50);
+ log(l,a,'later',75,80,50);
+ for(const p of [batchAt(70,2,71),batchAt(90,2.5,91)])l.actual.update([p],now());
+ const q=l.snapshot(now(),a);
+ assert.equal(q.rounds[1].weeklyActual.reason,'cycle');
+ assert.equal(q.rounds[1].weeklyComparison,undefined);
+ assert.equal(q.rounds[0].weeklyComparison.actual,.5);
+ assert.equal(q.turnTotals.settled,4);
+ assert.ok(Math.abs(q.turnTotals.actual-4.6)<1e-9);
+});
+
+test('an old one-second correction needs the verified login even when replaying a closed period',()=>{
+ const l=cardLedger();
+ const original=l.actual.history.get(a);
+ const fixed=batchAt(43,4.1,44,oldWeek,{created:2});
+ const echo=batchAt(43,4.1,61,afterCard,{created:2});
+ const fresh=batchAt(70,0,71,afterCard,{created:2});
+ const q=()=>l.snapshot(now(),a);
+ l.actual=usage(...structuredClone([...original,fixed]));
+ l.actual.complete.add(a);
+ l.actual.update([echo],now());
+ assert.equal(q().turnTotals.actual,4.1);
+ l.actual.update([fresh],now());
+ assert.equal(q().turnTotals.actual,4.1);
+ const copy=structuredClone(l.actual.history.get(a));
+ l.actual=new ActualUsage(true);
+ for(const p of copy)l.restore(p);
+ l.actual.complete.add(a);
+ l.actual.failed(cacheScopes([{thread_id:a,created_at:iso(2)}],'example','example'),now());
+ assert.equal(q().turnTotals.actual,4.1);
+ l.actual.failed(cacheScopes([{thread_id:a,created_at:iso(2)}],'other','example'),now());
+ assert.equal(q().turnTotals.actual,null);
+ l.actual.update([batchAt(90,0,91,afterCard,{created:2,account:'other'})],now());
+ assert.equal(q().turnTotals.actual,null);
+});
+test('partial history survives a reset without turning an unknown opening into a lifetime baseline',()=>{
+ const l=cardLedger();
+ const point=(s,value,fetched,cycle)=>batchAt(s+delay,value,fetched,cycle,{created:-width-100,status:'partial'});
+ const cycle=afterCard+delay;
+ l.samples.weekly=[];
+ for(const p of [balance(delay+45,99,oldWeek),balance(delay+60,0,cycle),balance(delay+65,0,cycle)])l.addPoint('weekly',p);
+ const legacy={...point(2,0,delay+3,oldWeek),createdAt:undefined};
+ l.actual=usage(legacy,point(20,2.5,delay+21,oldWeek),point(35,3.1,delay+36,oldWeek),point(40,4.1,delay+42,oldWeek));
+ l.actual.complete.add(a);
+ l.since=at(-width-200);
+ const q=()=>l.snapshot(now(),a);
+ const before=q().turnTotals;
+ assert.ok(before.settled>0);
+ for(const p of [point(40,4.1,delay+61,cycle),point(70,4.1,delay+71,cycle)]){
+  l.actual.update([p],now());
+  assert.deepEqual(q().turnTotals,before);
+  assert.equal(q().official.comparison,null);
+ }
+});
+test('a cutoff in the reset gap cannot provide a new baseline, even if a cycle is attached',()=>{
+ const l=cardLedger();
+ log(l,a,'new',61,65,10);
+ l.actual.update([batchAt(59,0,61,afterCard-1)],now());
+ l.actual.update([batchAt(70,1,71,afterCard-1)],now());
+ const q=l.snapshot(now(),a);
+ assert.equal(q.turnTotals.actual,4.1);
+ assert.equal(q.rounds[0].weeklyActual.percent,null);
+ assert.equal(q.rounds[0].weeklyComparison,undefined);
+});
+
 test('a new week with a cleared or continuous balance cannot replace or double a previous correction',()=>{
  const batch=(s,value,cycle)=>reading(s,value,{fetchedAt:at(s),
   plan:{...limits,primary:{...limits.primary,resetsAt:at(cycle)/1000}}});
@@ -551,7 +721,7 @@ test('a merged correction retained through a clean decline names its historical 
 
 test('a shifted renewal or an interrupted last reading cannot release the old pending estimate',()=>{
  for(const kind of ['drift','gap']){
-  const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true});
+  const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true,quietMs:1000});
   const point=(s,used,resetAt=at(3700))=>l.addPoint('weekly',{at:at(s),origin:'official',available:used!==null,used,resetAt});
   point(3240,98);point(3420,99);
   l.observe(a,event('task_started',3300,'one'));l.observe(a,tokens(a,'one',3360,100));
@@ -575,7 +745,7 @@ test('a shifted renewal or an interrupted last reading cannot release the old pe
 });
 
 test('a weekly reset preserves the unsettled part of an estimate without charging the next cycle',()=>{
- const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true});
+ const l=new QuotaLedger({since:at(0),now:()=>at(4250),actualEnabled:true,quietMs:1000});
  const point=(s,used,resetAt=at(4100))=>l.addPoint('weekly',{at:at(s),origin:'official',available:true,used,resetAt});
  point(3240,98);point(3420,99);
  l.observe(a,event('task_started',3300,'one'));
@@ -769,17 +939,83 @@ test('a prior window cannot replace a forward assignment or include an archived 
  assert.equal(later.official.reference.actual,.48);
 });
 
-test('a window containing a forward assignment never adds that amount twice',()=>{
+test('a confirmed window replaces an ambiguous forward share once and preserves an independent exit',()=>{
  const l=ledger();
  log(l,a,'old',10-width,15-width,1);log(l,a,'one',-90,-80,1);log(l,a,'new',32,36,1);
- l.actual=usage(partial(5,.9),partial(30,.6),partial(40,.7),partial(45,.7));
- const q=l.snapshot(now(),a);
- assert.equal(q.official.windowSummary.actual,.7);
- assert.equal(q.official.rolling.window,undefined);
- assert.equal(q.rounds[0].weeklyComparison.direction,'forward');
+ l.actual=usage(partial(5,.9),partial(30,.6),partial(40,.7));
+ const first=l.snapshot(now(),a);
+ assert.equal(first.rounds[0].weeklyComparison.direction,'forward');
+ assert.equal(first.turnTotals.settled,2);
+ assert.ok(Math.abs(first.turnTotals.actual-.4)<1e-10);
+ const last=partial(45,.7);
+ l.actual.update([last],now());
+ const q=l.snapshot(now(),a),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual([g.basis,g.count,g.actual],['window',2,.7]);
+ assert.equal(q.rounds[1].weeklyComparison.anchorId,g.anchorId);
  assert.equal(q.rounds[2].weeklyComparison.direction,'reverse');
- assert.ok(Math.abs(q.turnTotals.actual-.4)<1e-10);
- assert.equal(q.turnTotals.settled,2);
+ assert.deepEqual([q.official.rolling.forward,q.official.rolling.reverse,q.official.rolling.window],[0,1,1]);
+ assert.equal(q.official.windowSummary.actual,.7);
+ assert.equal(q.official.table.actual,.7);
+ assert.equal(q.official.comparison,null);
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[3,1]);
+ assert.equal(q.turnTotals.estimate,first.turnTotals.estimate);
+ l.actual.failed(new Map([[a,last.scope]]),now());
+ const page=l.snapshot(now(),a,{offset:1,limit:1});
+ assert.deepEqual(page.roundPage.continuation,g);
+ assert.deepEqual(page.turnTotals,q.turnTotals);
+});
+
+test('a repeated six-turn window can recover a missing five-turn subtotal without charging the sixth twice',()=>{
+ const l=ledger();
+ for(let i=0;i<5;i++)log(l,a,'prior'+i,-90+i*10,-85+i*10,1);
+ log(l,a,'latest',32,36,1);
+ // An older reading without a known cycle cannot supply an initial group.
+ l.actual=usage({...partial(2,.50),cycle:null},partial(5,.50),partial(30,.50),partial(40,.70),partial(45,.70));
+ const q=l.snapshot(now(),a),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual([q.turnTotals.settled,q.turnTotals.count,q.turnTotals.actual],[6,6,.70]);
+ assert.equal(g.basis,'window');
+ assert.ok(q.rounds.every(r=>r.weeklyComparison.anchorId===g.anchorId && r.weeklyActual.percent===null));
+ assert.equal(q.official.rolling.forward,0);
+ assert.equal(q.official.comparison,null);
+ for(const offset of [0,1,5]){
+  const page=l.snapshot(now(),a,{offset,limit:1});
+  assert.deepEqual(page.turnTotals,q.turnTotals);
+  if(offset)assert.deepEqual(page.roundPage.continuation,g);
+ }
+});
+
+test('unchanged postings do not promote three newly covered turns or merge fully assigned groups',()=>{
+ const l=ledger();
+ log(l,a,'first',-10,-5,1);
+ log(l,a,'second',12,14,1);
+ l.actual=usage(partial(5,.6),partial(20,.7),partial(25,.7));
+ const before=l.snapshot(now(),a);
+ assert.deepEqual(before.rounds.map(r=>r.weeklyComparison?.direction),['forward','initial']);
+ for(let i=0;i<3;i++)log(l,a,'new'+i,30+i*3,32+i*3,1);
+ for(const s of [40,50,60])l.actual.update([partial(s,.7)],now());
+ const after=l.snapshot(now(),a);
+ assert.deepEqual([after.turnTotals.settled,after.turnTotals.count,after.turnTotals.actual],[2,5,.7]);
+ assert.equal(after.official.rolling.window,undefined);
+ const charges=rows=>rows.map(({weeklyComparison:g})=>[g.anchorId,g.direction,g.count,g.actual]);
+ assert.deepEqual(charges(after.rounds.slice(3)),charges(before.rounds));
+ assert.ok(after.rounds.slice(0,3).every(r=>!r.weeklyComparison && r.weeklyActual.percent===null));
+});
+
+test('a possible but unproven posting to the missing turns cannot absorb a forward group',()=>{
+ const l=ledger();
+ log(l,a,'departed',10-width,15-width,1);
+ log(l,a,'unassigned',-90,-80,1);
+ log(l,a,'first',31,33,1);log(l,a,'second',34,36,1);
+ // The old charge left the window. The later .7 could all be new work,
+ // so the unassigned turn has a zero lower bound despite a positive total.
+ l.actual=usage(partial(5,.9),partial(30,0),partial(40,.7),partial(45,.7));
+ const q=l.snapshot(now(),a),g=q.rounds[0].weeklyComparison;
+ assert.deepEqual([g.direction,g.count,g.actual],['forward',2,.7]);
+ assert.equal(q.rounds[1].weeklyComparison.anchorId,g.anchorId);
+ assert.equal(q.rounds[2].weeklyComparison,undefined);
+ assert.equal(q.rounds[3].weeklyComparison.direction,'reverse');
+ assert.equal(q.official.rolling.window,undefined);
+ assert.equal(q.turnTotals.settled,3);
 });
 
 test('window inference cannot bypass missing history, disputed totals, zero, clipping or unlinked work',()=>{

@@ -14,7 +14,7 @@ The monitor reads local Codex records independently of the agent. It needs no AP
 
 [Full dashboard](docs/images/overview-en.png) · [Chinese light theme](docs/images/overview-zh.png) · [Understand weekly usage](#weekly-usage)
 
-*This guide covers source version v0.1.14. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
+*This guide covers source version v0.1.15. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
 
 ## Quick start
 
@@ -125,7 +125,7 @@ The service listens only on `127.0.0.1`. It reads local logs and SQLite records 
 | --- | --- |
 | Sessions and activity | Local JSONL and read-only SQLite. Coverage depends on log completeness and window history. |
 | Account quota | Local snapshots and account limits queried through your signed-in Codex client. `CODEX_MONITOR_CODEX_BIN` selects the executable. `CODEX_MONITOR_QUOTA_DISABLED=1` disables active quota queries, including session queries. |
-| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. The local `cache/codex-runtime-monitor/quota-v2/` cache keeps readings and token counts for about 8 days. Turn boundaries, status and linkage metadata are kept for about 16 days to reconstruct earlier windows. |
+| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. The local `cache/codex-runtime-monitor/quota-v2/` cache keeps readings and token samples for about 8 days and turn boundaries, status and links for about 16 days. Verified groups of settled turns and blocks of older unassigned turns below them keep their displayed usage, estimates and token counts until the last turn in the group is 8 days old, up to 16 days in total. Settled groups also store their subtotal and the information needed to verify it. |
 | Traffic and updates | Windows endpoints and a local Mihomo named pipe match TCP/UDP traffic. The chart retains up to 30 minutes and starts over on service restart. Manual update checks request public release information from GitHub. |
 
 <details>

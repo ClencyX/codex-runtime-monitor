@@ -146,6 +146,59 @@ function quotaView(){
   return {ui:new ctx.CodexMonitorQuotaView(get,ctx.CodexMonitorI18n),get,ctx};
 }
 
+test('the note distinguishes an inferred end from an unconfirmed outcome in both languages',()=>{
+ const {ui,get,ctx}=quotaView();
+ const row={id:'previous',startAt:start,status:'unknown'};
+ const note=()=>get('quota-history').children[0].children.at(-1).textContent;
+ for(const [lang,unknown,inferred] of [['zh-CN','结束未确认','已结束（时间推定）'],['en','Unconfirmed','Ended (time inferred)']]){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  ui.render({rounds:[row]});
+  assert.equal(note(),unknown);
+  ui.render({rounds:[{...row,endInferred:true}]});
+  assert.equal(note(),inferred);
+ }
+});
+
+test('posting is a single bilingual group cell, floors the bound and never labels an exact amount',()=>{
+ const {ui,get,ctx}=quotaView();
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  const reading={status:'pending',reason:'posting',anchorId:'b',count:2,percent:null,lowerBound:1.2399};
+  const rounds=['b','a'].map(id=>({id,startAt:start,weeklyActual:reading}));
+  const q={rounds,official:{enabled:true,status:'available',quiet:{tier:0},asOf:start,percent:1.2399},
+   turnTotals:{count:2,settled:0,actual:null}};
+  const cell=()=>get('quota-history').children[0].children[4];
+  ui.render(q);
+  assert.equal(cell().rowSpan,2);
+  assert.equal(cell().textContent,lang==='en'?'Posting (≥1.23%)':'入账中（≥1.23%）');
+  assert.match(cell().title,/6/);
+  assert.match(get('quota-official').title,/6/);
+  if(lang==='en')assert.doesNotMatch(cell().title+get('quota-official').title,/[㐀-鿿]/);
+  delete reading.lowerBound;
+  ui.render({...q,rounds:rounds.slice(1)});
+  assert.equal(cell().rowSpan,1);
+  assert.equal(cell().textContent,lang==='en'?'Posting':'入账中');
+ }
+});
+
+test('a retained settled group is explicitly historical in both languages and never suggests a new posting',()=>{
+ const {ui,get,ctx}=quotaView();
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  const group={anchorId:'two',count:2,retained:true,historical:true,fromAt:start-500,toAt:start,
+    actual:.21,estimate:{known:2,incomplete:0,percent:1.3}};
+  const rounds=['two','one'].map((id,i)=>({id,startAt:start-100-i*100,weeklyEstimate:{percent:.65},
+    weeklyComparison:i?{anchorId:'two'}:group}));
+  ui.render({rounds,official:{status:'partial',enabled:true,percent:.12,asOf:start},
+    turnTotals:{count:2,settled:2,actual:.21}});
+  const cell=get('quota-history').children[0].children[4];
+  assert.equal(cell.rowSpan,2);
+  assert.equal(cell.children.at(-1).textContent,lang==='en'?'Past total':'历史累计');
+  assert.doesNotMatch(cell.title,/等待延迟入账|Waiting for/i);
+  assert.match(get('quota-actual-sum').textContent,/0\.21%/);
+ }
+});
+
 test('partial reference appears once in the actual column and updates without changing the row',()=>{
  const {ui,get,ctx}=quotaView();
  const ref={anchorId:'two',kind:'partial',lookbackMinutes:10125,delayMinutes:45,fromAt:start-10125*60000,toAt:start-45*60000,
@@ -438,10 +491,32 @@ test('a severe group shortfall adds a localized posting notice below the total w
  }
 });
 
+test('a forward group keeps its attribution label while a posting shortfall appears and clears',()=>{
+ const {ui,get,ctx}=quotaView();
+ const group={anchorId:'last',count:2,fromAt:start-10000,toAt:start,direction:'forward',
+  before:1,after:1.2,actual:.2,estimate:{percent:1,known:2},lookbackMinutes:10125,delayMinutes:45,
+  firstAt:start-10000,lastAt:start};
+ const q={official:{enabled:true,status:'partial'},rounds:[
+  {id:'last',startAt:start-1000,weeklyComparison:group},
+  {id:'first',startAt:start-8000,weeklyComparison:{anchorId:'last',direction:'forward'}}]};
+ for(const lang of ['zh-CN','en']){
+  ctx.CodexMonitorI18n.setLanguage(lang);
+  for(const [amount,waiting] of [[.2,true],[.5,false]]){
+   group.actual=amount;group.after=group.before+amount;
+   ui.render(q);
+   const cell=get('quota-history').children[0].children[4];
+   assert.equal(cell.children.at(-1).textContent,lang==='en'?'Forward':'正向推算');
+   const hint=cell.children.find(child=>child.className==='quota-delay');
+   assert.equal(hint?.textContent,waiting?(lang==='en'?'Awaiting posting':'等待延迟入账'):undefined);
+  }
+ }
+});
+
 // Each synthetic group has a turn count, estimate, posted amount and optional idle increase.
 function postingSession(samples,prepare){
  const source='11111111-1111-4111-8111-111111111111',now=start+100000;
- const ledger=new QuotaLedger({since:start,now:()=>now,actualEnabled:true});
+ // Supply already accepted groups to test notice rules in isolation.
+ const ledger=new QuotaLedger({since:start,now:()=>now,actualEnabled:true,quietMs:0});
  ledger.actual.complete.add(source);
  let n=0,percent=0;
  const shares=new Map();

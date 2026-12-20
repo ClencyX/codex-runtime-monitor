@@ -1,5 +1,5 @@
 import {estimateTotals,rollingEdges,sameCycle} from './quota-actual.mjs';
-import {reportedEstimate} from './quota-estimate.mjs';
+import {closedForUsage,reportedEstimate} from './quota-estimate.mjs';
 import {buildUsageBounds} from './quota-bounds.mjs';
 
 const epsilon=1e-9;
@@ -96,11 +96,11 @@ function target(members,groups,before,delta,shares,calibration,bounds,additions=
   return {items,amount};
 }
 
-function collect(usage,source,work,latest,floor) {
+function collect(usage,source,work,latest,floor,from,carry) {
   const partial=latest.status==='partial';
   const cycles=partial?usage.rollingCycles(source,work,floor):null;
   const segments=[];
-  let segment, first, lastGood, gap, periodStart=latest.createdAt;
+  let segment, first, lastGood, gap, periodStart=Math.max(latest.createdAt,from);
   const readings=usage.readings(source);
   for(const p of readings) {
     // A lower balance at renewal cannot contain the full earlier total.
@@ -146,6 +146,23 @@ function collect(usage,source,work,latest,floor) {
   }
   const last=segment?.at(-1);
   if(last?.asOf!==latest.asOf || last.percent!==latest.percent)return [];
+  // Subtract an observed opening in preference to an inherited balance.
+  // Keep the inference local to replay; never alter an official receipt.
+  if(from && !partial) {
+    const [windows]=segments, opening=windows[0];
+    if(opening.percent>0) {
+      if(segments.length!==1 || opening.resumed)return [];
+      const inherited=work.some(t=>touches(t,opening));
+      const balance=inherited?carry:opening.percent;
+      if(!(balance>0) || balance>opening.percent)return [];
+      for(const w of windows)w.percent-=balance;
+      if(inherited) {
+        const posted=windows.find(w=>w.percent>0);
+        if(!posted)return [];
+        posted.inherited=true;
+      }
+    }
+  }
   // A single fresh cutoff is not a difference. It can still invalidate
   // an old group, especially if its left edge now cuts through a turn.
   return segments;
@@ -204,15 +221,15 @@ function summaries(summary,groups) {
 // The same last check applies to measured, rolling and replayed amounts.
 // An invalid group must disappear as a unit, including the single-turn
 // fallback and the independent comparison. Never mutate the replay cache.
-export function finalizeUsage({usage,source,groups,summary,turns,visible,readable,ready,candidate,pending,retainedFrom}) {
+export function finalizeUsage({usage,source,groups,summary,turns,visible,readable,ready,candidate,pending,retainedFrom,missing}) {
   const rows=new Set(visible.map(t=>t.key));
   const work=new Map(turns.map(t=>[t.key,t]));
   const counts=new Map(), invalid=new Set(), withheld=new Set();
   for(const [key,g] of groups) {
     const t=work.get(key), id=g.anchorId, owner=groups.get(id);
     counts.set(id,(counts.get(id)??0)+1);
-    if(!readable || !rows.has(key) || !t || t.unlinked || t.end==null ||
-       !['completed','terminated'].includes(t.status) || !owner || owner.anchorId!==id ||
+    if(!readable || missing?.has(key) || !rows.has(key) || !t || t.unlinked || t.end==null ||
+       !closedForUsage(t) || !owner || owner.anchorId!==id ||
        !Number.isFinite(owner.actual) || owner.actual<0 || !covered(t,owner) ||
        g.direction!==owner.direction || key!==id && g.count!=null)invalid.add(id);
   }
@@ -222,6 +239,8 @@ export function finalizeUsage({usage,source,groups,summary,turns,visible,readabl
     withheld.add(key);
   }
   if(!readable)for(const key of rows)withheld.add(key);
+  // A partial reading can still be shown as an unassigned reference.
+  if(missing)for(const key of missing)if(rows.has(key))withheld.add(key);
   if(invalid.size)delete summary.priorAt;
   summaries(summary,groups);
   if(!source)summary.comparison=null;
@@ -253,7 +272,7 @@ function verifiedHistory(usage,source,work,reference,retainedFrom) {
      ref.fromAt<Math.max(retainedFrom,usage.truncatedAt??0) ||
      !work.length || work.length!==reference.members.size ||
      work.some(t=>!reference.members.has(t.key) || !covered(t,ref) || t.end>=latest.cycle-7*86400000 || t.unlinked ||
-       !['completed','terminated'].includes(t.status)))return false;
+       !closedForUsage(t)))return false;
 
   // The latest scan may only cover the tail of a large log. An older
   // verified scan can extend it back to creation only through an overlap.
@@ -308,9 +327,34 @@ function lastWholeWindow(windows,work,latest,groups,state) {
   return index;
 }
 
-// A flat latest window can identify a total without any new posting.
-// Test the whole unassigned set in the normal task-expiry model, after
-// all corrections. Never feed this inference back as an observation.
+// A known window total does not prove that newly covered turns have
+// posted. Only replace whole, ambiguous inferences when the unassigned
+// remainder has a positive lower bound but no unique attribution.
+function canCombineWindow(keys,groups,bounds) {
+  const missing=new Set(), members=new Map();
+  for(const key of keys) {
+    const g=groups.get(key);
+    if(!g){missing.add(key);continue;}
+    const id=g.anchorId;
+    if(!members.has(id))members.set(id,new Set());
+    members.get(id).add(key);
+  }
+  // A group extending beyond the window must survive as a unit.
+  for(const [key,g] of groups)if(members.has(g.anchorId) && !keys.has(key))return false;
+  const remainder=bounds.range(missing);
+  if(!remainder || remainder.min<=epsilon || close(remainder.min,remainder.max))return false;
+  for(const [id,subset] of members) {
+    const g=groups.get(id);
+    if(!g || !subset.has(id) || g.count!==subset.size || !Number.isFinite(g.actual) || g.historical || g.unconfirmed ||
+       !['initial','forward','updated'].includes(g.direction))return false;
+    const r=bounds.range(subset);
+    if(!r || close(r.min,r.max) || g.actual<r.min-epsilon || g.actual>r.max+epsilon)return false;
+  }
+  return true;
+}
+
+// Test the whole window in the normal task-expiry model after all
+// corrections. Never feed this inference back as an observation.
 function windowTotal(windows,work,groups,shares,latest,summary,reference,state) {
   const current=windows.at(-1), ref=reference?.value;
   if(latest.status!=='partial' || current.asOf!==latest.asOf || current.percent!==latest.percent)return false;
@@ -328,13 +372,18 @@ function windowTotal(windows,work,groups,shares,latest,summary,reference,state) 
   // needs another complete observation. A pure exit leaves a known subset.
   const items=work.filter(t=>touches(t,w));
   if(!items.length || items.some(t=>!covered(t,w) || !covered(t,prior) || t.unlinked ||
-     !['completed','terminated'].includes(t.status) || groups.has(t.key) || state.pending.has(t.key)))return false;
+     !closedForUsage(t) || state.pending.has(t.key)))return false;
+  const overlaps=items.some(t=>groups.has(t.key));
+  if(overlaps && (historical || items.every(t=>groups.has(t.key)) ||
+     summary.intervals.some(i=>i.fromAt<w.toAt && i.toAt>w.fromAt)))return false;
   const keys=keysOf(items);
   if(!historical && keys.size!==reference.members.size)return false;
   for(const key of reference.members)if(!keys.has(key))return false;
   const prefix=historical?windows.slice(0,index+1):windows;
-  const range=buildUsageBounds(prefix,work)?.range(keys);
+  const bounds=buildUsageBounds(prefix,work);
+  const range=bounds?.range(keys);
   if(!range || !close(range.min,w.percent) || !close(range.max,w.percent))return false;
+  if(overlaps && !canCombineWindow(keys,groups,bounds))return false;
   if(historical) {
     // The old amount must still be feasible, not necessarily final.
     // Later cuts can hide simultaneous expiry and delayed posting.
@@ -361,12 +410,27 @@ function windowTotal(windows,work,groups,shares,latest,summary,reference,state) 
 function replay(windows,work,groups,shares,calibration,latest,summary,state) {
   const partial=latest.status==='partial';
   let previous, waiting;
+  const applied=w=>{
+    summary.intervals=summary.intervals.filter(i=>i.fromAt<w.fromAt || i.toAt>w.toAt);
+    state.changed=true;
+  };
   for(const [index,w] of windows.entries()) {
     const items=work.filter(t=>touches(t,w));
     if(items.some(t=>!covered(t,w)))continue;
     const keys=keysOf(items), prior=previous;
     previous={...w,keys,items};
     if(!items.length || prior && (w.percent<prior.percent || prior.items.some(t=>!keys.has(t.key)))) {
+      waiting=null;
+      continue;
+    }
+    if(w.inherited) {
+      // A positive, mature difference supports the whole block, not its
+      // individual turns. Keep it out of independent accuracy comparisons.
+      if(items.some(t=>groups.has(t.key) || t.unlinked || !closedForUsage(t)))continue;
+      const range=buildUsageBounds(windows.slice(0,index+1),work)?.range(keys);
+      if(!range || !close(range.min,w.percent) || !close(range.max,w.percent))continue;
+      install(items,groups,shares,w,w.percent,false);
+      applied(w);
       waiting=null;
       continue;
     }
@@ -380,7 +444,7 @@ function replay(windows,work,groups,shares,calibration,latest,summary,state) {
         (w.resumed?.percent===0 && (items.some(t=>state.pending.has(t.key)) ||
           !work.some(t=>touches(t,w.resumed)))) ||
         (owner?.actual===0 && owner.toAt===w.toAt);
-      if(opening && items.every(t=>!t.unlinked && ['completed','terminated'].includes(t.status)) &&
+      if(opening && items.every(t=>!t.unlinked && closedForUsage(t)) &&
          items.some(t=>hasTokens(t) || shares.get(t.key)?.percent>0 || shares.get(t.key)?.pending)) {
         waiting={keys:new Set()};
         for(const key of keys)state.pending.add(key);
@@ -415,7 +479,7 @@ function replay(windows,work,groups,shares,calibration,latest,summary,state) {
       return !g || g.count!==count || g.direction==='reverse' || g.toAt>w.toAt;
     }))continue;
     if(!partial && !owners.size)continue;
-    if(items.some(t=>t.unlinked || !['completed','terminated'].includes(t.status)))continue;
+    if(items.some(t=>t.unlinked || !closedForUsage(t)))continue;
     // Work can be missing before the first retained cutoff. A nonzero
     // observation with no possible work must not be explained away.
     // Never let a later unfinished task erase an earlier correction.
@@ -452,15 +516,14 @@ function replay(windows,work,groups,shares,calibration,latest,summary,state) {
     } else {
       install(items,groups,shares,w,w.percent,partial);
     }
-    summary.intervals=summary.intervals.filter(i=>i.fromAt<w.fromAt || i.toAt>w.toAt);
-    state.changed=true;
+    applied(w);
   }
 }
 
 // Bound the expensive solve to a single selected chat; snapshots can poll
 // multiple times each second. Cache only derived rows, never raw prompts.
 const cache=new WeakMap();
-export function reconcileUsage(usage,source,turns,shares,calibration,groups,summary,retainedFrom,reference) {
+export function reconcileUsage(usage,source,turns,shares,calibration,groups,summary,retainedFrom,reference,from=0,carry) {
   const latest=usage.active.get(source);
   if(!latest || latest.provisional || !Number.isFinite(latest.createdAt) ||
      !Number.isFinite(latest.asOf) || !latest.cycle ||
@@ -468,14 +531,15 @@ export function reconcileUsage(usage,source,turns,shares,calibration,groups,summ
   const work=turns.filter(t=>t.source===source && !t.internal)
     .sort((a,b)=>a.start-b.start || a.key.localeCompare(b.key));
   if(!work.length || work.length>12000)return;
-  const segments=collect(usage,source,work,latest,Math.max(retainedFrom,usage.truncatedAt??0));
+  const segments=collect(usage,source,work,latest,Math.max(retainedFrom,usage.truncatedAt??0,from),from,carry);
   if(!segments.length)return;
   const signature=JSON.stringify([source,latest.scope,latest.status,latest.cycle,summary.revised,segments,
     reference && [reference.value,[...reference.members]],
     work.map(t=>[t.key,t.start,t.end,t.status,t.unlinked,!!t.interrupted,!!t.tokenHistory?.size,
       hasTokens(t),
       reportedEstimate(t,shares.get(t.key)),calibration?.get(t.key)]),[...groups],summary.intervals,summary.rolling]);
-  const old=cache.get(usage);
+  const cacheKey=usage.replayKey??usage;
+  const old=cache.get(cacheKey);
   if(signature===old?.signature) {
     groups.clear();
     for(const [id,g] of old.groups)groups.set(id,{...g, ...(g.estimate?{estimate:{...g.estimate}}:{})});
@@ -515,7 +579,7 @@ export function reconcileUsage(usage,source,turns,shares,calibration,groups,summ
     }
   }
   if(state.changed)summaries(summary,groups);
-  cache.set(usage,{signature,pending,priorAt:summary.priorAt,groups:structuredClone(groups),intervals:structuredClone(summary.intervals),
+  cache.set(cacheKey,{signature,pending,priorAt:summary.priorAt,groups:structuredClone(groups),intervals:structuredClone(summary.intervals),
     comparison:summary.comparison && {...summary.comparison},rolling:summary.rolling && {...summary.rolling}});
   return pending;
 }

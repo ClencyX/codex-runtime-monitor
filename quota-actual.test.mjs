@@ -12,7 +12,8 @@ import {QuotaJournal} from './quota-journal.mjs';
 const a='11111111-1111-4111-8111-111111111111', b='22222222-2222-4222-8222-222222222222';
 const c='33333333-3333-4333-8333-333333333333', d='44444444-4444-4444-8444-444444444444';
 const base=Date.UTC(2026,11,15), time=n=>base+n*1000, iso=n=>new Date(time(n)).toISOString();
-const limits={planType:'plan',primary:{windowDurationMins:10080,resetsAt:time(20000)/1000,usedPercent:4},secondary:null};
+const quiet=6*3600;
+const limits={planType:'plan',primary:{windowDurationMins:10080,resetsAt:time(80000)/1000,usedPercent:4},secondary:null};
 const thread=(id=a,children=[])=>({thread_id:id,created_at:iso(-100),descendant_thread_ids:children});
 const row=(percent,id=a,status='available')=>({thread_id:id,weekly_limit_percent:percent,data_status:status,usage_source:'included_plan'});
 const turn=(start,end,source=a)=>({source,key:source+':'+start,start:time(start),end:end?time(end):null,status:end?'completed':'running'});
@@ -207,16 +208,16 @@ test('range totals preserve account, reset, correction, cutoff and full-history 
 });
 
 test('a 53-turn comparison carries one summary across pages without duplicating its owner',()=>{
-  const now=()=>time(5500),ledger=new QuotaLedger({now,actualEnabled:true,since:time(-1)});
+  const now=()=>time(2*quiet+5500),ledger=new QuotaLedger({now,actualEnabled:true,since:time(-1)});
   for(let i=0;i<60;i++){
-    const n=10+i*3;
+    const n=10+i*3+(i>=53?quiet:0);
     for(const [type,at] of [['task_started',n],['task_complete',n+1]]){
       ledger.observe(a,{type:'event_msg',timestamp:iso(at),payload:{type,turn_id:'turn-'+i}});
     }
   }
   ledger.actual.update([start],now());
-  ledger.actual.update([point(168,105.904)],now());
-  ledger.actual.update([point(190,106.404)],now());
+  ledger.actual.update([point(168+quiet,105.904)],now());
+  ledger.actual.update([point(190+2*quiet,106.404)],now());
   const page=(offset,limit)=>ledger.snapshot(now(),a,{offset,limit});
   const first=page(0,20),owner=first.rounds[7].weeklyComparison;
   assert.equal(owner.count,53);
@@ -231,7 +232,7 @@ test('a 53-turn comparison carries one summary across pages without duplicating 
 });
 
 test('journal reopens without exposing stale account data and detects off-page same-thread work',t=>{
-  const home=temp(t), now=()=>time(5500);
+  const home=temp(t), now=()=>time(quiet+5500), closing=point(quiet+25,end.percent);
   const journal=new QuotaJournal(home,time(-1));
   const ledger=new QuotaLedger({journal,now,actualEnabled:true,since:journal.since});
   for(const [turn_id,n] of [['first',10],['second',21]]) {
@@ -240,10 +241,10 @@ test('journal reopens without exposing stale account data and detects off-page s
     }
   }
   ledger.actual.update([start],now());
-  ledger.actual.update([end],now());
+  ledger.actual.update([closing],now());
   const reload=new QuotaLedger({journal,now,since:journal.since,actualEnabled:true});
   assert.equal(reload.snapshot(now(),a).official.percent,null);
-  reload.actual.update([end],now());
+  reload.actual.update([closing],now());
   assert.equal(reload.actual.history.get(a).length,2);
   for (const offset of [0,1]) {
     const q=reload.snapshot(now(),a,{offset,limit:1});
@@ -341,7 +342,7 @@ test('one eligible turn settles from a durable baseline after restarting the mon
   const log=[['task_started',10],['task_complete',20]].map(([type,n])=>
     JSON.stringify({type:'event_msg',timestamp:iso(n),payload:{type,turn_id:'turn'}}));
   fs.writeFileSync(file,log.join('\n')+'\n');
-  now=400;sample=point(25,end.percent,{children:[b]});
+  now=quiet+400;sample=point(quiet+25,end.percent,{children:[b]});
   const resumed=open();
   t.after(()=>resumed.stop());
   await resumed.poll([entry],a);await resumed.refreshing;await resumed.usagePending;
@@ -373,7 +374,7 @@ test('offline cache survives both network failures, cold start and paging, then 
   const auth=path.join(home,'auth.json');
   const signIn=account_id=>fs.writeFileSync(auth,JSON.stringify({tokens:{account_id,access_token:'fake-secret'}}));
   signIn('mine');
-  let n=5000, offline=false, response=5, percent=1, loginPlan=limits;
+  let n=quiet+5000, offline=false, response=5, percent=1, loginPlan=limits;
   const now=()=>time(n);
   const reader={read:async()=>{
     if(offline)throw Error('timeout');
@@ -399,7 +400,7 @@ test('offline cache survives both network failures, cold start and paging, then 
   };
   log('first',6,9);log('later',10,20);
   await refresh();
-  response=25;percent=1.25;
+  response=quiet+25;percent=1.25;
   const online=await refresh();
   const group=online.rounds[0].weeklyComparison;
   assert.equal(group.actual,.25);assert.equal(group.count,2);
@@ -409,7 +410,7 @@ test('offline cache survives both network failures, cold start and paging, then 
   assert.equal(before.length,2);assert.doesNotMatch(before.join(''),/mine|fake-secret|Authorization|account_id|plan/);
   const check=q=>{
     assert.equal(q.official.stale,true);assert.equal(q.official.cachedStatus,'available');
-    assert.equal(q.official.asOf,time(25));assert.equal(q.official.fetchedAt,now());
+    assert.equal(q.official.asOf,time(quiet+25));assert.equal(q.official.fetchedAt,now());
     assert.equal(q.official.percent,1.25);
     assert.deepEqual(q.rounds.find(r=>r.turnId==='later').weeklyComparison,group);
     assert.deepEqual(saved(),before);
@@ -422,14 +423,15 @@ test('offline cache survives both network failures, cold start and paging, then 
   const older=m.snapshot(a,{offset:1,limit:1});
   assert.deepEqual(older.rounds[0].weeklyComparison,{anchorId:group.anchorId});
   assert.deepEqual(older.roundPage.continuation,group);
-  log('new',28,30);
+  log('new',quiet+28,quiet+30);
   const pending=await refresh();check(pending);
-  assert.equal(pending.rounds[0].weeklyActual.reason,'pending');
+  assert.equal(pending.rounds[0].weeklyActual.reason,'posting');
   assert.equal(pending.rounds[0].weeklyComparison,undefined);
-  response=35;percent=1.5;check(await refresh()); // ranking came back first
+  n+=quiet;
+  response=2*quiet+35;percent=1.5;check(await refresh()); // ranking came back first
   offline=false;
   const fresh=await refresh();
-  assert.equal(fresh.official.stale,false);assert.equal(fresh.official.asOf,time(35));
+  assert.equal(fresh.official.stale,false);assert.equal(fresh.official.asOf,time(2*quiet+35));
   assert.equal(fresh.rounds[0].weeklyActual.percent,.25);
   assert.deepEqual(fresh.rounds[1].weeklyComparison,group);
   assert.equal(saved().length,3);
@@ -441,7 +443,7 @@ test('offline cache survives both network failures, cold start and paging, then 
   for(const status of [401,403]){
     response=status;assert.equal((await refresh()).official.percent,null);
     response='offline';assert.equal((await refresh()).official.percent,null);
-    response=35;assert.equal((await refresh()).official.percent,1.5);
+    response=2*quiet+35;assert.equal((await refresh()).official.percent,1.5);
   }
   fs.writeFileSync(auth,'{}');response='offline';
   assert.equal((await refresh()).official.percent,null);
