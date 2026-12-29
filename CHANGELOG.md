@@ -1,5 +1,47 @@
 # Changelog / 更新记录
 
+## v0.1.16 — 2026-12-29
+
+**Happy holidays! 🎄🎉**
+
+### What's new
+
+- **Back up quota records.** Choose **Account quota → Save quota records as…** to save a local ZIP. Enable automatic backups to save changed records on startup. Keep these unencrypted files private.
+
+  ![Save quota records as… and the confirmation after a successful save](docs/images/quota-save-en.png)
+
+- **Review older usage.** Turn on **Include backups in quota calculations** to view saved and recent records together. Overlapping records count only once.
+
+  ![Quota backup folder, automatic backups and the option to include backups in calculations](docs/images/backup-settings-en.png)
+
+- **See more detail in Weekly actual.** A **Cross-cycle estimate** shows a group total across a quota reset. A **Quiet period estimate** shows usage for a single turn or a group when the available readings support it. Both count toward the session total.
+- **Open older sessions from compressed logs.** The monitor reads Codex `.jsonl.zst` files directly without modifying them.
+- Further improved quota calculations.
+- Fixed cases where historical totals disappeared after a quota reset or group totals were missing while scrolling.
+
+> **Known issue.** Including backups can hide recent weekly usage totals for some sessions. Turn off **Include backups in quota calculations** to return to the recent view. Your backup files stay in place.
+
+---
+
+**假期快乐！🎄🎉**
+
+### 更新内容
+
+- **新增「另存额度记录」。** 在「账户额度记录」中选择文件夹，即可将本机记录保存为 ZIP。启用自动备份后，监控会在启动时保存有变化的记录。ZIP 未加密，请妥善保管。
+
+  ![账户额度记录中的另存按钮和保存成功提示](docs/images/quota-save-zh.png)
+
+- **支持回看更早的额度记录。** 开启「结合备份数据计算额度」后，可在同一张表中查看备份和近期记录，重复记录只计一次。
+
+  ![额度记录备份设置中的存储位置、自动备份和结合备份数据计算额度开关](docs/images/backup-settings-zh.png)
+
+- **「实际周耗」新增两种推算。** 「跨周期合计推算」显示跨越额度重置的多轮合计。「静置推算」根据可核验的读数显示单轮用量或整组合计。两种推算均计入表头合计。
+- **支持读取压缩会话日志。** 无需手动解压，即可查看 Codex 已压缩的 `.jsonl.zst` 会话记录，原文件保持不变。
+- 进一步优化额度计算逻辑。
+- 修复了部分会话在额度重置后历史合计消失、滚动表格时分组合计显示不完整等问题。
+
+> **已知问题**　部分会话开启「结合备份数据计算额度」后，近期的实际周耗合计可能暂时不显示。关闭该选项即可回到近期视图，备份文件会保留。
+
 ## v0.1.15 — 2026-12-20
 
 ### What's new

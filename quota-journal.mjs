@@ -18,7 +18,8 @@ function boundaryRecord(r) {
 
 // This cache contains quota observations and turn boundaries, never prompts or tool output.
 export class QuotaJournal {
-  constructor(home, now) {
+  constructor(home, now, backup=null) {
+    this.backup=backup;
     this.dir = path.join(home, 'cache', 'codex-runtime-monitor', 'quota-v2');
     this.since = now;
     this.error = false;
@@ -44,6 +45,7 @@ export class QuotaJournal {
   }
 
   files(now) {
+    this.backup?.beforeCleanup(now);
     const earliest=dateName(now-quotaRetention), oldest=dateName(now-boundaryRetention);
     const keep=[];
     for(const name of fs.readdirSync(this.dir).sort()) {
@@ -90,24 +92,31 @@ export class QuotaJournal {
 
   // Display-only data is not a stream of observations. Replace its bounded
   // set atomically, without appending copies to the accounting journal.
-  readDisplay() {
+  readDisplay() { return this.readGroups('display-groups.json'); }
+  writeDisplay(groups) { this.displayError=!this.writeGroups('display-groups.json',groups); }
+  readQuiet() { return this.readGroups('quiet-proofs.json'); }
+  writeQuiet(groups) { this.quietError=!this.writeGroups('quiet-proofs.json',groups); }
+  readTerms() { return this.readGroups('confirmed-terms.json'); }
+  writeTerms(terms) { this.termsError=!this.writeGroups('confirmed-terms.json',terms); }
+
+  readGroups(name) {
     try {
-      const file=path.join(this.dir,'display-groups.json');
+      const file=path.join(this.dir,name);
       if(fs.statSync(file).size>16*1024*1024)return [];
       const groups=JSON.parse(fs.readFileSync(file,'utf8'));
       return Array.isArray(groups)?groups:[];
     } catch { return []; }
   }
 
-  writeDisplay(groups) {
-    const file=path.join(this.dir,'display-groups.json');
+  writeGroups(name,groups) {
+    const file=path.join(this.dir,name);
     try {
       fs.writeFileSync(file+'.tmp',JSON.stringify(groups));
       fs.renameSync(file+'.tmp',file);
-      this.displayError=false;
+      return true;
     } catch {
       // An unavailable presentation cache must not cancel verified charges.
-      this.displayError=true;
+      return false;
     }
   }
 
@@ -122,6 +131,7 @@ export class QuotaJournal {
       // A leading newline also isolates a truncated last record following an unclean exit.
       const day=dateName(at), suffix=day<dateName(now-quotaRetention)?'.bounds.jsonl':'.jsonl';
       fs.appendFileSync(path.join(this.dir,day+suffix), '\n' + JSON.stringify(record));
+      this.backup?.appended(record,suffix==='.bounds.jsonl');
     } catch { this.error = true; }
   }
 }

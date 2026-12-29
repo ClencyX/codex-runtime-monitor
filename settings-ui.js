@@ -18,17 +18,22 @@
   const status=get('pref-message');
   const note=message || (connected?'':'监控服务未连接，暂时无法更改采集设置。');
   status.hidden=!note;status.textContent=t(note);
+  renderBackup();
  }
  function update(settings,online){
   if(pending)return;
   connected=online&&!!settings;
   if(settings)current=settings;
   if(dialog.open)render();
-  else get('quota-settings-link').hidden=!current||current.session;
+  else{
+   get('quota-settings-link').hidden=!current||current.session;
+   renderBackup();
+  }
  }
  function open(session=false){
   onPage=false;get('order-finish').hidden=true;
   message='';render();dialog.showModal();
+  manage('status');
   dialog.querySelector('.prefs-body').scrollTop=0;
   if(session&&!get('pref-session').disabled)get('pref-session').focus({preventScroll:true});
  }
@@ -75,6 +80,62 @@
   }else save(key,enabled);
  });
  consent.addEventListener('close',()=>{if(consent.returnValue==='enable')save('session',true);});
+ let backup=null,working=false,result='',request=0;
+ const problems={
+  picker:'无法打开文件夹选择器。',settings:'未能保存备份设置。',
+  save:'备份未完成，请检查目录权限和可用空间。',empty:'暂无可用额度记录。',
+  directory:'备份目录不可用，请重新选择。',busy:'正在备份，请稍后再试。',
+  offline:'无法连接备份服务。'
+ };
+ function backupSettingsInactive(){
+  return !connected||current?.session!==true;
+ }
+ function renderBackup(){
+  const inactive=backupSettingsInactive();
+  get('backup-settings').setAttribute('aria-disabled',String(inactive));
+  get('quota-save').disabled=!connected||working;
+  for(const id of ['backup-browse','backup-default','backup-auto','backup-history'])get(id).disabled=inactive||pending||working||!backup;
+  if(backup){
+   get('backup-folder').textContent=backup.folder;
+   get('backup-default').hidden=!backup.custom;
+   get('backup-auto').checked=backup.auto;
+   get('backup-history').checked=backup.history;
+   get('backup-summary').textContent=t('{n} 份备份 · {size} · 上次备份 {time}')
+    .replace('{n}',backup.count).replace('{size}',(backup.bytes/1048576).toFixed(2)+' MiB')
+    .replace('{time}',backup.last?new Date(backup.last).toLocaleString(root.CodexMonitorI18n.locale()):'—');
+  }
+  const msg=t(result||problems[backup?.issue]||'');
+  for(const id of ['backup-message','quota-save-message']){
+   const box=get(id);box.textContent=msg;box.hidden=!msg||(id==='quota-save-message'&&dialog.open);
+   box.classList.toggle('backup-error',Object.values(problems).includes(result)||!!backup?.issue);
+  }
+ }
+ async function manage(action,value){
+  if(working||!connected)return;
+  if(action!=='status'&&action!=='save'&&(backupSettingsInactive()||pending||!backup))return;
+  const id=++request;
+  working=action!=='status';
+  result=action==='save'||action==='choose'?'请选择文件夹…':'';
+  renderBackup();
+  try{
+   const res=await fetch('/api/quota/backup',{method:'POST',headers:{'Content-Type':'application/json','X-Monitor-Action':'quota-backup'},
+    body:JSON.stringify({action,value}),signal:AbortSignal.timeout(315000)});
+   const data=await res.json();
+   if(id!==request)return;
+   if(data.info)backup=data.info;
+   if(!res.ok)result=problems[data.error]||problems.save;
+   else if(data.cancelled)result='';
+   else if(action!=='status'){
+    result=data.saved?'已保存额度记录，并设为备份读取位置。':'';
+    root.dispatchEvent(new Event('monitor-settings-saved'));
+   }
+  }catch{if(id===request)result=problems.offline;}
+  finally{if(id===request){working=false;renderBackup();}}
+ }
+ get('quota-save').addEventListener('click',()=>manage('save'));
+ get('backup-browse').addEventListener('click',()=>manage('choose'));
+ get('backup-default').addEventListener('click',()=>manage('default'));
+ for(const key of ['auto','history'])get('backup-'+key).addEventListener('change',e=>manage(key,e.target.checked));
  root.addEventListener('codex-monitor-language-change',render);
  root.CodexMonitorSettings={update};
 })(globalThis);

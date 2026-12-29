@@ -570,6 +570,42 @@ test('a replayed handoff keeps its prior window after early reset without a new 
  }
 });
 
+test('a missing official row keeps a verified direct subtotal with a successor-bounded end',()=>{
+ const retry=now-day;
+ const full=(at,percent)=>({...partial(at-45*60000,percent),createdAt:now-2*day,status:'available'});
+ const rows=[{...task(a,'missing',retry-hour,retry),status:'unknown'},
+  task(a,'retry',retry),task(a,'last',retry+hour),
+  full(retry-hour-1000,0),full(retry+10*hour,.21),full(retry+14*hour,.21)];
+ const gap={...full(now-2*hour,null),status:'unavailable'};
+ const initial=displayedLedger(rows,now).snapshot(now,a);
+ assert.deepEqual([initial.turnTotals.settled,initial.turnTotals.actual],[3,.21]);
+ for(const tail of [[gap],[gap,{...full(now-hour,null),status:'unavailable',cycle:null}]]){
+  const l=displayedLedger([...rows,...tail],now);
+  const q=l.snapshot(now,a);
+  assert.deepEqual(q.turnTotals,initial.turnTotals);
+  assert.equal(q.official.status,'unavailable');
+  assert.equal(q.official.percent,null);
+  assert.equal(q.official.comparison,null);
+  assert.equal(q.official.intervals.length,0);
+  assert.equal(q.rounds[0].weeklyComparison.unconfirmed,true);
+  assert.equal(q.rounds[2].endInferred,true);
+  assert.equal(q.rounds[2].status,'unknown');
+  assert.equal(q.rounds[2].weeklyActual.percent,null);
+  assert.equal(l.snapshot(now,a,{offset:2,limit:1}).roundPage.continuation.actual,.21);
+ }
+ for(const mode of ['running','unknown','other','clipped','scope','correction']){
+  const history=structuredClone([...rows,gap]);
+  if(mode==='running')Object.assign(history[1],{status:'running',end:null});
+  if(mode==='unknown')history[1].status='unknown';
+  if(mode==='other')history[1].source=b;
+  if(mode==='clipped')history[3]=full(retry-hour/2,0);
+  if(mode==='scope')history.at(-1).scope='c'.repeat(64);
+  if(mode==='correction')history.push(full(now-hour,.14));
+  const q=displayedLedger(history,now).snapshot(now,a);
+  assert.deepEqual([q.turnTotals.settled,q.turnTotals.actual],[0,null],mode);
+ }
+});
+
 test('an inferred end is not a full comparison sample or a reason to split at a clipped cutoff',()=>{
  const retry=now-day;
  const point=(at,percent)=>({...partial(at-45*60000,percent),createdAt:now-2*day,status:'available'});

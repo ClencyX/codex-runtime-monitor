@@ -6,7 +6,7 @@ import {closedForUsage,reportedEstimate} from './quota-estimate.mjs';
 const day = 86_400_000;
 // Provisional alignment for partial totals. Both offsets start at the raw
 // batch cutoff. Changing them replays the same unmodified journal readings.
-const rollingPolicy = Object.freeze({lookbackMinutes:168*60+45, delayMinutes:45});
+export const rollingPolicy = Object.freeze({lookbackMinutes:168*60+45, delayMinutes:45});
 export function rollingEdges(asOf) {
   return {
     oldEdge:asOf-rollingPolicy.lookbackMinutes*60000,
@@ -29,6 +29,7 @@ export const usageScope = (account,plan,created) => digest([account,plan,created
 // the account ID or the plan. The adjacent scopes keep the one-second fix
 // usable on a cold start when even the rate-limits request fails.
 const neighbors=new WeakMap();
+export const usageProof=point=>neighbors.get(point);
 function cacheStamp(account,p,earlier,later) {
   return digest(['usage-v1',account,p.source,p.createdAt,p.scope,earlier,later]);
 }
@@ -176,9 +177,9 @@ export function usagePoints(response, threads, account, limits, now, coverage) {
   });
 }
 
-function usableRecord(p,now) {
+function usableRecord(p,now,retention=quotaRetention) {
   return threadId(p.source) && /^[a-f0-9]{64}$/.test(p.scope) && typeof p.grouped === 'boolean' &&
-    valid(p.at) && p.at <= now+5000 && valid(p.asOf) && p.asOf <= p.at+5000 && p.asOf >= now-quotaRetention &&
+    valid(p.at) && p.at <= now+5000 && valid(p.asOf) && p.asOf <= p.at+5000 && p.asOf >= now-retention &&
     (p.cycle === null || valid(p.cycle) && p.cycle > p.at && p.asOf >= p.cycle-7*day) &&
     (p.coveredFrom === null || valid(p.coveredFrom)) &&
     (['available','partial'].includes(p.status) && valid(p.percent) || p.status === 'unavailable' && p.percent === null);
@@ -250,7 +251,8 @@ export function turnTotals(tasks, estimates, groups, reference, waiting=0) {
 }
 
 export class ActualUsage {
-  constructor(enabled, journal) {
+  constructor(enabled, journal, retention=quotaRetention) {
+    this.retention=retention;
     this.enabled = enabled;
     this.journal = journal;
     this.history = new Map();
@@ -270,7 +272,7 @@ export class ActualUsage {
   }
 
   add(point, now, persist) {
-    if ((!this.enabled && persist) || !usableRecord(point,now) || point.provisional) return;
+    if ((!this.enabled && persist) || !usableRecord(point,now,this.retention) || point.provisional) return;
     const list = this.history.get(point.source) ?? [];
     const last=list.at(-1);
     const stored=appendReading(list,point);
@@ -278,6 +280,18 @@ export class ActualUsage {
     this.history.set(point.source,list);
     if (persist && stored!==last) this.journal?.append(stored.at,stored,now);
     return stored;
+  }
+
+  // A login-verified query can finish before the local log scan. Upgrade
+  // coverage on that exact batch, using the same merge as a repeated poll.
+  confirmLocalCoverage(point,now) {
+    if(!this.enabled || point !== this.active.get(point.source) || point.coveredFrom!==null ||
+       this.truncatedAt || point.stale || point.provisional || point.sessionReading ||
+       !valid(point.percent) || this.revisions.get(point.source)>=0)return;
+    const last=this.history.get(point.source)?.at(-1);
+    if(!last || ['asOf','scope','createdAt','cycle','status','percent','grouped'].some(k=>last[k]!==point[k]))return;
+    const verified={...point,coveredFrom:0};
+    if(this.add(verified,now,true))this.activate(verified,neighbors.get(point));
   }
 
   // Only this verified view may join adjacent creation timestamps. Keep
@@ -385,7 +399,7 @@ export class ActualUsage {
   // Task boundaries have a longer horizon. A quiet or disconnected client
   // must not reuse expired readings just because no refresh has arrived.
   expire(now) {
-    const cutoff=now-quotaRetention;
+    const cutoff=now-this.retention;
     if(this.oldest>=cutoff)return;
     this.oldest=Infinity;
     for(const [source,list] of this.history){

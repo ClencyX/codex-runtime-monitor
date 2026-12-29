@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
+import {compressedHeader,compressedLog,readCompressed} from './compressed-log.mjs';
 
 const timestamp=value=>{if(typeof value==='number')return value<1e12?value*1000:value;const n=Date.parse(value);return Number.isFinite(n)?n:null;};
 export function blankState(id=''){
@@ -471,7 +472,30 @@ export class SessionTail{
   while((end=this.buffer.indexOf('\n'))>=0){const line=this.buffer.slice(0,end);this.buffer=this.buffer.slice(end+1);if(this.dropping){this.dropping=false;continue;}try{this.accept(JSON.parse(line));}catch{} }
   if(this.buffer.length>32*1024*1024){this.buffer='';this.dropping=true;}
  }
+ async loadCompressed(){
+  // Keep a partially decoded or damaged archive out of the live selection.
+  const staged=new SessionTail(this.file,blankState(this.state.id),true,this.forkCreatedAt);
+  try{
+   const size=await readCompressed(this.file,chunk=>staged.consume(staged.decoder.write(chunk)));
+   if(staged.buffer||staged.dropping||staged.decoder.lastNeed)throw new Error('Incomplete log');
+   const title=this.state.title;
+   Object.assign(this.state,staged.state,{title});
+   this.turns=staged.turns;
+   this.offset=size;
+   this.logRevision++;
+   this.logRoutes=null;
+   this.initialized=true;
+  }catch{
+   this.state.readError='暂时无法读取压缩会话日志';
+   this.retryAt=Date.now()+30000;
+  }
+ }
  poll(boundary){
+  if(compressedLog(this.file)){
+   if(!this.initialized&&!this.loading&&!(this.retryAt>Date.now()))
+    this.loading=this.loadCompressed().finally(()=>{this.loading=null;});
+   return this.loading;
+  }
   try{
    const size=fs.statSync(this.file).size;
     if(size<this.offset){const keep={id:this.state.id,title:this.state.title};nextSettings.delete(this.state);Object.assign(this.state,blankState(this.state.id),keep);this.offset=0;this.buffer='';this.decoder=new StringDecoder('utf8');this.initialized=false;this.inherited=false;this.turns.clear();this.pendingLogs.clear();this.logRoutes=null;this.logRevision++;}
@@ -499,12 +523,16 @@ export class SessionTail{
 
 
 const classificationCache=new Map();
-function sessionIdentity(file){
- if(classificationCache.has(file))return classificationCache.get(file);
+function sessionIdentity(file,stat){
+ const compressed=compressedLog(file);
+ const stamp=compressed?stat.size+':'+stat.mtimeMs:null;
+ const cached=classificationCache.get(file);
+ if(cached?.stamp===stamp)return cached.identity;
  let fd;
  try{
   fd=fs.openSync(file,'r');const chunks=[];let size=0;
-  while(size<1024*1024){const b=Buffer.alloc(8192),n=fs.readSync(fd,b,0,b.length,size);if(!n)break;const end=b.subarray(0,n).indexOf(10);chunks.push(b.subarray(0,end>=0?end:n));size+=n;if(end>=0)break;}
+  if(compressed)chunks.push(compressedHeader(fd,stat.size));
+  else while(size<1024*1024){const b=Buffer.alloc(8192),n=fs.readSync(fd,b,0,b.length,size);if(!n)break;const end=b.subarray(0,n).indexOf(10);chunks.push(b.subarray(0,end>=0?end:n));size+=n;if(end>=0)break;}
   const record=JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/,''));
   if(record.type!=='session_meta')return false;
   const source=record.payload?.source;
@@ -517,7 +545,7 @@ function sessionIdentity(file){
    originalId:record.payload.forked_from_id?null:identifier(record.payload.id),
    forked:!!parentId && record.payload.forked_from_id===parentId,
    agentName:typeof pathName==='string'?pathName.split('/').filter(Boolean).pop()?.slice(0,100):null};
-  classificationCache.set(file,identity);return identity;
+  classificationCache.set(file,{identity,stamp});return identity;
  }catch{return false;}finally{if(fd!==undefined)fs.closeSync(fd);}
 }
 // Only recorded task starts determine automatic following; log writes are not task starts.
@@ -551,13 +579,29 @@ export function visibleSessions(sessions,includeInternal=false,pinnedId=null,req
 
 export function discoverSessions(home){
  const root=path.join(home,'sessions');let files=[];
- try{files=fs.readdirSync(root,{recursive:true}).filter(x=>/(?:^|[\\/])rollout-[^\\/]+\.jsonl$/.test(x));}catch{return [];}
+ try{files=fs.readdirSync(root,{recursive:true}).filter(x=>/(?:^|[\\/])rollout-[^\\/]+\.jsonl(?:\.zst)?$/.test(x));}catch{return [];}
  const names=new Map();try{for(const line of fs.readFileSync(path.join(home,'session_index.jsonl'),'utf8').split('\n')){try{const v=JSON.parse(line);if(v.id&&v.thread_name)names.set(v.id,String(v.thread_name).slice(0,100));}catch{}}}catch{}
- const recent=files.flatMap(f=>{const id=path.basename(f).match(/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\.jsonl$/i)?.[1];if(!id)return [];try{const file=path.join(root,f),stat=fs.statSync(file);return [{id,file,mtime:stat.mtimeMs,title:names.get(id)||`会话 ${id.slice(0,8)}`}];}catch{return [];}}).sort((a,b)=>b.mtime-a.mtime);
+ // A client may leave both files during compression or resumption.
+ const byId=new Map();
+ for(const f of files){
+  const id=path.basename(f).match(/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\.jsonl(?:\.zst)?$/i)?.[1];
+  if(!id)continue;
+  try{
+   const file=path.join(root,f),stat=fs.statSync(file),prior=byId.get(id);
+   if(prior && (compressedLog(file)!==compressedLog(prior.file)?compressedLog(file):stat.mtimeMs<=prior.mtime))continue;
+   byId.set(id,{id,file,stat,mtime:stat.mtimeMs,title:names.get(id)||`会话 ${id.slice(0,8)}`});
+  }catch{}
+ }
+ const recent=[...byId.values()].sort((a,b)=>b.mtime-a.mtime);
  const selected=[];let normal=0,internal=0,agents=0;
  // Creation dates and internal traffic cannot displace recently active chats.
- for(const entry of recent){
-  const identity=sessionIdentity(entry.file)||{},isGuardianReview=Boolean(identity.isGuardianReview);
+ for(const {stat,...entry} of recent){
+  const identity=sessionIdentity(entry.file,stat);
+  if(compressedLog(entry.file)){
+   if(!identity)continue; // Never expose an unidentified review as a main chat.
+   entry.archiveStamp=stat.size+':'+stat.mtimeMs;
+  }
+  const isGuardianReview=!!identity?.isGuardianReview;
   if(isGuardianReview?internal>=500:identity.isWorkAgent?agents>=500:normal>=500)continue;
   selected.push({...entry,...identity,isGuardianReview});
   if(isGuardianReview)internal++;else if(identity.isWorkAgent)agents++;else normal++;

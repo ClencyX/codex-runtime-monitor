@@ -365,6 +365,7 @@ async function stopMonitor(){
  window.close();
 }
 $('stop').addEventListener('click',stopMonitor);
+window.addEventListener('monitor-backup-view-changed',()=>resetQuotaPage(quotaScope));
 window.addEventListener('monitor-settings-saved',()=>{generation++;stateController?.abort();poll();});
 function showOffline(message){globalThis.CodexMonitorSettings?.update(null,false);$('offline').hidden=false;text('offline',message);$('health-dot').classList.add('bad');}
 function checkStateFreshness(){

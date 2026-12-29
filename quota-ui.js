@@ -68,6 +68,30 @@
   while(groupKey(records[j])===key && records[j].id!==key)j++;
   return j-i;
  }
+ // A clipped block needs the full-view estimate and continuity check from
+ // this page's snapshot. Never substitute a sum of just the visible shares.
+ function quietGroup(records,ids,actual,part){
+  const first=records.findIndex(row=>ids.has(row.id)),count=ids.size;
+  const span=part?.span??count;
+  if(first<0 || first+span>records.length || (part && (part.first!==first || span<1 || span>=count)))return;
+  const remaining=new Set(ids);
+  let amount=0,known=0,incomplete=0,pending=false;
+  for(let i=first;i<first+span;i++){
+   const row=records[i],reason=row.weeklyActual?.reason,share=row.weeklyEstimate;
+   if(!remaining.delete(row.id)||groupKey(row)||(reason!=='unallocated'&&reason!=='incomplete'))return;
+   if(part)continue;
+   if(share?.pending)pending=true;
+   if(!Number.isFinite(share?.percent)||share.percent<0)continue;
+   amount+=share.percent;
+   known++;
+   if(share.partial||share.pending)incomplete++;
+  }
+  if(part)return {first,span,count,actual,estimate:part.estimate};
+  // Use the same unrounded row shares as the header, including recorded zeros.
+  const estimate=known && (known<count||incomplete)?
+   {subtotal:amount,known,incomplete}:{percent:known?amount:null,pending};
+  return {first,span,count,actual,estimate};
+ }
  function addTotal(cell,text,t,label='合计'){
   const line=root.document.createElement('strong');
   line.className='quota-total';
@@ -116,7 +140,8 @@
   const total=group.estimate;
   const amount=total?.subtotal??total?.percent;
   const valid=Number.isFinite(amount)&&amount>=0&&!total.pending;
-  const knownOnly=total?.subtotal!=null||group.retained||group.direction==='initial'||group.direction==='updated';
+  const knownOnly=total?.subtotal!=null||group.retained||group.direction==='initial'||group.direction==='updated'||
+    group.direction==='crossCycle'&&(total?.known<group.count||total?.incomplete>0);
   const coverage=knownOnly?estimateCoverage(total.known,group.count,total.incomplete,t):'';
   return {valid,amount,knownOnly,coverage,estimated:valid?'*'+format(amount):total?.pending?t('待结算'):'—'};
  }
@@ -197,12 +222,13 @@
   view.addEventListener('scroll',refresh,{passive:true});
   const observer=new root.ResizeObserver(refresh);
   observer.observe(head);observer.observe(table);
-  return (rows,records,continuation,reference,format,t)=>{
+  return (rows,records,continuation,reference,format,t,quiet)=>{
    groups=[];
    rows.forEach((row,i)=>{
     const r=records[i],ref=reference&&r.referenceAnchor===reference.anchorId?reference:null;
     const continued=i===0&&continuation&&continuation.anchorId===r.weeklyComparison?.anchorId;
-    const group=continued?continuation:r.weeklyComparison;
+    const isQuiet=i===quiet?.first;
+    const group=isQuiet?quiet:continued?continuation:r.weeklyComparison;
     const data=ref||group;
     if(!(data?.count>1)||!Number.isFinite(data.actual))return;
     const cell=row.querySelector('.quota-merged');
@@ -211,12 +237,14 @@
     const summary=ref?null:comparisonEstimate(group,format,t);
     const known=ref||summary.knownOnly;
     const estimated=ref?(Number.isFinite(ref.estimate)?'*'+format(ref.estimate):'—'):summary.estimated;
-    const label=ref?t(ref.kind==='partial'?'部分累计':'历史累计'):t(group.retained?'历史累计':group.historical?'历史窗口累计推算':group.basis==='window'?'窗口累计推算':'合计');
+    const label=isQuiet?t('静置推算'):ref?t(ref.kind==='partial'?'部分累计':'历史累计'):
+     group.direction==='crossCycle'?t('跨周期合计推算'):
+     t(group.retained?'历史累计':group.historical?'历史窗口累计推算':group.basis==='window'?'窗口累计推算':'合计');
     const labels=[t(known?'已知合计':'合计')+' '+estimated,label+' '+format(data.actual)];
     const start=cell.querySelector('.quota-total')||cell;
     const tips=start===cell?[labels[0],count+labels[1]]:[row.querySelector('.quota-sum-owner')?.title||labels[0],cell.title];
     if(start===cell&&summary?.coverage)tips[0]+='\n'+summary.coverage;
-    const notice=ref?null:postingNotice(group,format,t);
+    const notice=ref||isQuiet?null:postingNotice(group,format,t);
     if(notice&&start===cell)tips[1]+='\n'+notice.tip;
     groups.push({row,cell,start,count,labels,tips,notice,referenceOnly:ref && !ref.assigned});
    });
@@ -277,12 +305,24 @@
    if(q?.official?.revised)notices.push(t('官方累计曾下修或时间回退，受影响的区间暂不结算。'));
    if(q?.journalError)notices.push(t('额度记录缓存读写异常，重启后可能缺少部分记录。'));
    if(q?.readErrors||q?.limited)notices.push(t('部分日志未能完整采集，相关轮次的消耗可能未知。'));
+   const archived=!!q?.archive;
+   const label=get('quota-actual-label');
+   if(label)label.textContent=t(archived?'历史实际周耗合计':'实际周耗');
+   const archiveNote={loading:'正在读取历史备份，暂时显示近期记录。',partial:'部分备份无效，已跳过。',directory:'备份目录不可用，请重新选择。',
+    invalid:'未找到可用备份，显示近期记录。',empty:'未找到可用备份，显示近期记录。',unavailable:'历史计算暂不可用，显示近期记录。'}[q?.archiveState];
+   if(archiveNote)notices.push(t(archiveNote));
+   if(q?.backupIssue)notices.push(t('自动备份未完成，请检查备份设置。'));
    set('quota-notice',notices.join('\n'));get('quota-notice').hidden=!notices.length;
    const enabled=!!q?.official?.enabled,locale=this.i18n.locale();
-   const officialPercent=v=>v>0&&v<0.01?'<0.01%':v.toLocaleString(locale,{minimumFractionDigits:2,maximumFractionDigits:2})+'%';
+   const officialPercent=v=>!Number.isFinite(v)?'—':v>0&&v<0.01?'<0.01%':v.toLocaleString(locale,{minimumFractionDigits:2,maximumFractionDigits:2})+'%';
    const reference=enabled?q.official.reference:null;
    const noteForReference=reference?referenceNote(reference,t,date):'';
    const o=q?.official,windowTotals=enabled?o.table:null,totals=q?.turnTotals;
+   const candidate=enabled&&!o.stale&&!o.provisional&&!o.sessionReading?o.conditional:null;
+   const inferred=new Set(candidate?.ids);
+   const conditional=inferred.size && Number.isFinite(candidate.amount) && candidate.amount>0 &&
+    totals?.settled+inferred.size<=totals?.count?candidate:null;
+   const individual=new Map(conditional?.values?.map(v=>[v.id,v.amount]));
    const info=officialSummary(o,t,officialPercent,date);
    const rolling=enabled?o.rolling:null;
    const directions=rolling?((rolling.initial?t('首笔 1 组')+' · ':'')+(rolling.window?t('窗口累计 1 组')+' · ':'')+
@@ -298,10 +338,21 @@
     timing.push(t('最新部分累计 {value}（含跨界用量，仅供参考）').replace('{value}',officialPercent(o.windowSummary.actual)));
     timing.push(t('表头含历史窗口推算，截至 {time}').replace('{time}',date(rolling.historyAt)));
    }
+   if(conditional){
+    if(o.status==='unavailable' && conditional.historical)timing.splice(0,timing.length,info);
+    const label=conditional.historical?t('历史静置推算'):t('静置推算');
+    const count=inferred.size===1?t('单轮'):t('共 {n} 轮').replace('{n}',inferred.size);
+    timing.push(t('窗口累计 {total}，{label} {count}合计 {amount}，已计入表头，尚待确认')
+     .replace('{total}',officialPercent(o.percent)).replace('{label}',label)
+     .replace('{count}',count).replace('{amount}',officialPercent(conditional.amount)));
+    if(conditional.historical)timing.push(t('推算依据截至 {time}').replace('{time}',date(conditional.asOf)));
+   }else if(o?.unallocated>0)timing.push(t('窗口累计 {total}，其中 {amount} 归属待确认，未计入合计')
+    .replace('{total}',officialPercent(o.percent)).replace('{amount}',officialPercent(o.unallocated)));
    if(o?.stale)timing.push(t('刷新失败，显示本地缓存'));
    // Keep failures and missing data visible even without a usable window.
    const showStatus=!enabled || !!o?.sessionReading || !['partial','available'].includes(o?.stale?o.cachedStatus:o?.status) || o?.provisional;
-   set('quota-official',showStatus||!timing.length?info:timing.join('\n'));
+   set('quota-official',showStatus&&!conditional?.historical||!timing.length?info:timing.join('\n'));
+   if(archived)get('quota-official').textContent+='\n'+t('表头合计涵盖全部可用历史，账户剩余额度仍按当前周期显示。');
    const total=(id,covered,value,estimated=false)=>{
     if(!totals?.count){setQuotaSummary(get(id),'','');return;}
     const count=t('{k}/{n}轮').replace('{k}',covered).replace('{n}',totals.count);
@@ -310,7 +361,9 @@
    };
    set('quota-turn-count',totals?t('共 {n} 轮').replace('{n}',totals.count):'');
    total('quota-estimate-sum',totals?.known,totals?.estimate,true);
-   total('quota-actual-sum',totals?.settled,totals?.actual);
+   // The estimate covers unassigned turns across all pages. Its per-turn values only explain the subtotal.
+   if(conditional)total('quota-actual-sum',totals.settled+inferred.size,(totals.actual??0)+conditional.amount);
+   else total('quota-actual-sum',totals?.settled,totals?.actual);
    get('quota-task-heading').title=totals?[t('本会话共记录 {n} 轮').replace('{n}',totals.count),
     windowTotals?t('窗口内共 {n} 轮').replace('{n}',windowTotals.count):''].filter(Boolean).join(' · '):'';
    get('quota-estimate-heading').title=totals?estimateCoverage(totals.known,totals.count,totals.incomplete,t):'';
@@ -341,7 +394,8 @@
    const offset=q?.roundPage?.offset??0;
    const stale=!!q?.official?.stale;
    const continuation=enabled&&records.length?q?.roundPage?.continuation:null;
-   const historyKey=JSON.stringify([records,hideFive,enabled,this.i18n.language,offset,stale,reference,continuation]);
+   const quietPart=conditional?q.roundPage?.quietGroup:null;
+   const historyKey=JSON.stringify([records,hideFive,enabled,this.i18n.language,offset,stale,reference,continuation,conditional,quietPart]);
    if(historyKey===this.historyKey)return;
    this.historyKey=historyKey;
    const view=get('quota-table-scroll'), next=new Map();
@@ -357,10 +411,25 @@
     }
    }
    this.pageOffset=offset;
+   const exact=n=>n.toLocaleString(locale,{maximumSignificantDigits:12})+'%';
+   function showEstimateTotal(cell,group,range){
+    const {valid,amount,knownOnly,coverage,estimated}=comparisonEstimate(group,officialPercent,t);
+    cell.className='quota-sum-owner';
+    if(group.count!==1){
+     if(knownOnly && valid)addKnownTotal(cell,estimated,t);
+     else addTotal(cell,estimated,t);
+    }
+    cell.title=range+'\n'+t(knownOnly?'已知合计':'预估合计')+' '+(valid?'*'+exact(amount):group.estimate?.pending?t('待结算'):t('数据不完整'))+'\n'+cell.title;
+    if(coverage)cell.title=coverage+'\n'+cell.title;
+    return coverage;
+   }
+   const quiet=conditional && inferred.size>1 && !individual.size?quietGroup(records,inferred,conditional.amount,quietPart):null;
    const rows=records.map((row,i)=>{
-    const span=enabled?visibleSpan(records,i):1;
+    const merged=quiet && i>=quiet.first && i<quiet.first+quiet.span;
+    const span=merged?(i===quiet.first?quiet.span:0):enabled?visibleSpan(records,i):1;
     const ref=reference && row.referenceAnchor===reference.anchorId?reference:null;
-    const signature=JSON.stringify([row,hideFive,enabled,this.i18n.language,span,stale,ref]);
+    const inferredRow=!!conditional&&inferred.has(row.id),inferredAmount=individual.get(row.id);
+    const signature=JSON.stringify([row,hideFive,enabled,this.i18n.language,span,stale,ref,inferredRow,i===quiet?.first?quiet:inferredAmount]);
     const cached=this.rowCache.get(row.id);
     if(cached?.signature===signature){next.set(row.id,cached);return cached.element;}
     const tr=root.document.createElement('tr'),title=root.document.createElement('td'),label=root.document.createElement('span'),time=root.document.createElement('small');
@@ -384,29 +453,26 @@
       actual.rowSpan=span;
       actual.className='quota-merged';
       if(row.id===group.anchorId){
-       estimate.className='quota-sum-owner';
-       const total=group.estimate;
-       const {valid,amount,knownOnly,coverage,estimated}=comparisonEstimate(group,officialPercent,t);
        const count=group.count===1?t('单轮'):t('共 {n} 轮').replace('{n}',group.count);
        const range=count+' · '+date(group.fromAt)+' – '+date(group.toAt);
-       const exact=n=>n.toLocaleString(locale,{maximumSignificantDigits:12})+'%';
+       const coverage=showEstimateTotal(estimate,group,range);
        actual.textContent=count;
        const initial=group.direction==='initial', updated=group.direction==='updated', windowTotal=group.basis==='window';
-       if(group.count!==1){
-        if(knownOnly && valid)addKnownTotal(estimate,estimated,t);
-        else addTotal(estimate,estimated,t);
-       }
        addTotal(actual,officialPercent(group.actual),t,group.count===1?null:'合计');
        const notice=postingNotice(group,officialPercent,t);
        appendNotice(actual,notice);
-       estimate.title=range+'\n'+t(knownOnly?'已知合计':'预估合计')+' '+(valid?'*'+exact(amount):total?.pending?t('待结算'):t('数据不完整'))+'\n'+estimate.title;
-       if(coverage)estimate.title=coverage+'\n'+estimate.title;
        actual.title=range+'\n'+t('实际合计')+' '+exact(group.actual);
        if(group.retained){
         const badge=root.document.createElement('small');
         badge.textContent=t('历史累计');
         actual.appendChild(badge);
         actual.title+='\n'+badge.textContent;
+       }else if(group.direction==='crossCycle'){
+        const badge=root.document.createElement('small');
+        badge.textContent=t('跨周期合计推算');
+        actual.appendChild(badge);
+        actual.title=badge.textContent+' · '+range+'\n'+exact(group.after)+' − '+exact(group.before)+' = '+exact(group.actual)+
+         '\n'+t('已计入会话合计，未计入本周新增');
        }else if(updated && !windowTotal){
         const badge=root.document.createElement('small');
         badge.textContent=t('合并推算');
@@ -434,6 +500,25 @@
        actual.textContent=t('见合计');
        actual.title=t('合计见该区间最后一轮');
       }
+     }else if(inferredRow && !group && !ref && (reading?.reason==='unallocated'||reading?.reason==='incomplete')){
+      if(merged || Number.isFinite(inferredAmount)&&inferredAmount>0){
+       actual.rowSpan=span;
+       actual.className='quota-merged';
+       actual.textContent=merged?t('共 {n} 轮').replace('{n}',quiet.count):t('单轮');
+       if(merged)showEstimateTotal(estimate,quiet,actual.textContent+' · '+t('静置推算'));
+       addTotal(actual,officialPercent(merged?conditional.amount:inferredAmount),t,merged?'合计':null);
+       const badge=root.document.createElement('small');
+       badge.textContent=t('静置推算');
+       actual.appendChild(badge);
+       actual.title=merged?t('整组金额已计入表头，无法确定各轮用量。旧任务如有补录，推算结果可能变化。'):
+        t('本轮按已核验的历史金额推算，假定旧任务没有继续补录。已计入表头，合计按未舍入数值计算。');
+      }else{
+       actual.textContent=t('静置推算');
+       actual.title=t('标记的轮次共用上方合计。推算假定旧任务没有继续补录，后续读数可能改变结果。');
+      }
+     }else if(reading?.reason==='unallocated'){
+      actual.textContent=t('归属待确认');
+      actual.title=t('窗口差额可能包含其他轮次的补录，暂不能确定本轮实际周耗。');
      }else if(reading?.reason==='posting'){
       actual.rowSpan=span;
       actual.className='quota-merged quota-reference';
@@ -455,8 +540,8 @@
        count.textContent=t('共 {n} 轮').replace('{n}',ref.count);
        actual.appendChild(count);
        addTotal(actual,officialPercent(ref.actual),t,null);
-       estimate.className='quota-sum-owner';
-       if(Number.isFinite(ref.estimate)){
+       if(ref.count>1)estimate.className='quota-sum-owner';
+       if(ref.count>1 && Number.isFinite(ref.estimate)){
         addKnownTotal(estimate,'*'+officialPercent(ref.estimate),t);
         estimate.title+='\n'+t('已知合计')+' *'+ref.estimate.toLocaleString(locale,{maximumSignificantDigits:12})+'%\n'+noteForReference;
        }
@@ -488,6 +573,7 @@
      tr.appendChild(td);
     }
     const note=root.document.createElement('td'),notes=[];
+    if(row.boundaryOnly)notes.push(t('仅读到任务边界'));
     if(row.status==='running')notes.push(t('进行中'));
     if(row.status==='unknown')notes.push(t(row.endInferred?'已结束（时间推定）':'结束未确认'));
     if(row.status==='terminated')notes.push(t('任务终止'));
@@ -499,7 +585,7 @@
    this.rowCache=next;
    if(anchor)view.scrollTop+=next.get(anchor).element.getBoundingClientRect().top-anchorTop;
    get('quota-history-empty').hidden=rows.length>0;
-   this.pinTotals?.(rows,records,continuation,reference,officialPercent,t);
+   this.pinTotals?.(rows,records,continuation,reference,officialPercent,t,quiet);
   }
   countdown(ms){let seconds=Math.max(0,Math.ceil(ms/1000));const days=Math.floor(seconds/86400);seconds%=86400;const hours=Math.floor(seconds/3600);seconds%=3600;const minutes=Math.floor(seconds/60);seconds%=60;const en=this.i18n.language==='en';return [days?days+(en?'d':' 天'):null,hours||days?hours+(en?'h':' 小时'):null,minutes||hours||days?minutes+(en?'m':' 分'):null,seconds+(en?'s':' 秒')].filter(Boolean).join(' ');}
  }

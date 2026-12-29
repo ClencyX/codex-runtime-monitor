@@ -14,7 +14,7 @@ The monitor reads local Codex records independently of the agent. It needs no AP
 
 [Full dashboard](docs/images/overview-en.png) · [Chinese light theme](docs/images/overview-zh.png) · [Understand weekly usage](#weekly-usage)
 
-*This guide covers source version v0.1.15. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
+*This guide covers source version v0.1.16. Screenshots and animations show the real interface with synthetic data and optional session queries enabled. The Release badge above tracks the latest published version on GitHub.*
 
 ## Quick start
 
@@ -87,12 +87,42 @@ Open **⚙ Settings → Data collection → Session usage**, review the request 
 - Account quota, session usage and network traffic have separate switches. Changes take effect immediately and survive restarts. With account checks off, session totals still refresh. New breakdowns require a verified plan and weekly cycle.
 - The service checks about every five minutes while running. Official batches may arrive less often. If a refresh fails, previously verified readings remain available. Collection stops when you exit the service.
 - **Official window** is the period used to compare local records with the official total. For partial totals the monitor provisionally looks back seven days from 45 minutes before the **As of** timestamp. Late postings and shifts in the window can change group totals. Hover over the **?** at the lower right of the panel for details, or read the [worked example](CHANGELOG.md).
+- **Cross-cycle estimate** shows the total for a group of turns spanning a quota reset. It counts toward the session total and is excluded from this week's increase.
+- **Quiet period estimate** shows individual amounts when the records support them. Consecutive turns that can only be measured together share one subtotal, even when you scroll across pages. For nonconsecutive turns, check the subtotal above the table. The **Weekly actual** header counts each covered turn and adds the subtotal once. Conflicting readings remove the estimate. Confirmed usage replaces it.
 
-[![Settings with three independent data switches and display options](docs/images/settings-en.png)](docs/images/settings-en.png)
+[![Settings for data collection, quota backups, display and alerts](docs/images/settings-en.png)](docs/images/settings-en.png)
 
 [![Collapsed panel with estimates for the current and previous turns and the remaining weekly allowance](docs/images/quota-collapsed-en.png)](docs/images/quota-collapsed-en.png)
 
 On weekly-only plans, the collapsed panel shows estimates for the current and previous turns. Pending estimates temporarily show `0%` there. Expand the panel to see the status. If the account also provides a five-hour allowance, the summary shows five-hour usage.
+
+### Save and use quota history
+
+Expand **Account quota**, select **Save quota records as…** and choose a folder. The monitor saves the cached records for all local sessions to a ZIP file and uses the same folder to read backups.
+
+[![Save quota records as… and the confirmation after a successful save](docs/images/quota-save-en.png)](docs/images/quota-save-en.png)
+
+Open **Settings → Quota backups** to change the folder, check backup count and size, or enable the two options below. Both switches are independent and off by default.
+
+[![Quota backup folder, automatic backups and the option to include backups in calculations](docs/images/backup-settings-en.png)](docs/images/backup-settings-en.png)
+
+Turning off **Session usage** grays out the backup settings and preserves your choices. Turn it back on to edit them. You can still save existing records manually, and automatic backups continue if already enabled.
+
+- **Back up quota records on startup** saves changed records at service startup and before daily cleanup. The monitor keeps the ZIP files until you remove them. No scheduled task is needed.
+- **Include backups in quota calculations** deduplicates observations and applies each original reporting window. Scroll through all available turns in the selected session. Table totals can span multiple periods. The remaining balance still covers the current period. Larger histories take longer to load and use more memory. Turn this off to return to recent records.
+
+The default folder is `codex-runtime-monitor/quota-backups/` under the Codex data directory. Keep these unencrypted ZIP files private. They include session IDs, timestamps, quota readings and token counts.
+
+> **Known issue.** Including backups can hide recent weekly usage totals for some sessions. Turn off **Include backups in quota calculations** to return to the recent view. Your backup files stay in place.
+
+<details>
+<summary>See an example with backups included</summary>
+
+The two turns from December 4 add 0.63% to the recent 2.10%, bringing **Historical weekly usage** to 2.73%. The 84% remaining at the top still refers to the current period.
+
+[![Historical weekly usage covers seven turns while the balance shows the current period](docs/images/quota-history-en.png)](docs/images/quota-history-en.png)
+
+</details>
 
 ## Investigate a wait or a network problem
 
@@ -123,9 +153,9 @@ The service listens only on `127.0.0.1`. It reads local logs and SQLite records 
 
 | Feature | Data and connections |
 | --- | --- |
-| Sessions and activity | Local JSONL and read-only SQLite. Coverage depends on log completeness and window history. |
+| Sessions and activity | Reads local JSONL, compressed session logs (`.jsonl.zst`) and SQLite in read-only mode. Coverage depends on log completeness and window history. |
 | Account quota | Local snapshots and account limits queried through your signed-in Codex client. `CODEX_MONITOR_CODEX_BIN` selects the executable. `CODEX_MONITOR_QUOTA_DISABLED=1` disables active quota queries, including session queries. |
-| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. The local `cache/codex-runtime-monitor/quota-v2/` cache keeps readings and token samples for about 8 days and turn boundaries, status and links for about 16 days. Verified groups of settled turns and blocks of older unassigned turns below them keep their displayed usage, estimates and token counts until the last turn in the group is 8 days old, up to 16 days in total. Settled groups also store their subtotal and the information needed to verify it. |
+| Session usage | The optional query sends only the session metadata listed above in its request body. Credentials are used in memory. The local `cache/codex-runtime-monitor/quota-v2/` cache keeps readings and token samples for about 8 days and turn boundaries, status and links for about 16 days. Verified groups of settled turns and blocks of older unassigned turns below them keep their displayed usage, estimates and token counts until the last turn in the group is 8 days old, up to 16 days in total. Settled groups also store their subtotal and the information needed to verify it. The monitor keeps turn IDs, timestamps, amounts and checksums locally to verify quiet period estimates. Confirmed amounts used for these estimates expire with their supporting turn records, within 16 days. |
 | Traffic and updates | Windows endpoints and a local Mihomo named pipe match TCP/UDP traffic. The chart retains up to 30 minutes and starts over on service restart. Manual update checks request public release information from GitHub. |
 
 <details>

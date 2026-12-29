@@ -3,7 +3,7 @@ import {closedForUsage} from './quota-estimate.mjs';
 
 const hour=3600000;
 export const quietTime=6*hour;
-const stableTime=8*hour;
+export const stableTime=8*hour;
 const numeric=p=>p && !p.provisional && Number.isFinite(p.asOf) && Number.isFinite(p.percent) &&
  (p.status==='available'||p.status==='partial');
 
@@ -29,9 +29,11 @@ function classify(p,turns,previous,delay){
  const age=p.asOf-end;
  const batch={p,members,clean,tier:null};
  if(age<delay)batch.tier=0;
- else if(clean && members.length && p.cycle){
+ else if(clean && members.length){
   const confirmed=previous?.tier>0 && previous.p.percent===p.percent && comparable(previous,batch);
-  batch.tier=age>=stableTime || confirmed?2:1;
+  batch.windowStable=age>=stableTime || confirmed;
+  // Only an identified period may participate in differences.
+  if(p.cycle)batch.tier=batch.windowStable?2:1;
  }
  return batch;
 }
@@ -56,7 +58,7 @@ export function quietSettlement(raw,source,turns,delay=quietTime){
  }
  const active=raw.active.get(source);
  if(!delay || !numeric(active) || !turns.length)return {usage:raw};
- const rows=raw.readings(source),accepted=[];
+ const rows=raw.readings(source),accepted=[],stable=[];
  let previous,lastEligible,through=0,filtered=false;
  for(const p of rows){
   if(!numeric(p) || p.scope!==active.scope || p.createdAt!==active.createdAt){
@@ -72,6 +74,7 @@ export function quietSettlement(raw,source,turns,delay=quietTime){
     comparable(lastEligible,batch);
   if(batch.tier!==0 && !wait){
    accepted.push(p);
+   if(batch.tier===2)stable.push(p);
    lastEligible=batch;
    through=accepted.length;
   }else{
@@ -86,7 +89,8 @@ export function quietSettlement(raw,source,turns,delay=quietTime){
  if(!previous || previous.p.asOf!==active.asOf)return {usage:raw};
  const held=previous!==lastEligible;
  const quiet={tier:previous.tier,settledAsOf:lastEligible?.p.asOf??null};
- if(!filtered)return {usage:raw,quiet};
+ if(active.cycle===null && previous.windowStable)quiet.windowStable=true;
+ if(!filtered)return {usage:raw,quiet,stable};
  const view=new ActualUsage(raw.enabled);
  view.complete=raw.complete;
  view.truncatedAt=raw.truncatedAt;
@@ -99,7 +103,7 @@ export function quietSettlement(raw,source,turns,delay=quietTime){
   view.activate(held?lastEligible.p:active);
   if(!held)view.revisions.set(source,raw.revisions.get(source));
  }
- return {usage:view,quiet,held};
+ return {usage:view,quiet,held,stable};
 }
 
 // Only a verified early reset can split these adjacent periods. An unchanged

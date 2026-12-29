@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import {Readable} from 'node:stream';
 import {MonitorSettings,changeSettings} from './settings.mjs';
 import {QuotaMonitor} from './quota.mjs';
@@ -21,6 +22,81 @@ function post(settings,body,apply=()=>{},headers={}){
  req.headers={origin,'x-monitor-action':'change-settings','content-type':'application/json',...headers};
  return changeSettings(req,origin,settings,apply);
 }
+
+test('backup preferences follow the saved session switch without losing values or disabling manual export',async()=>{
+ const nodes=new Map(),actions=[];
+ function get(id){
+  if(!nodes.has(id))nodes.set(id,Object.assign(new EventTarget(),{
+   classList:{toggle(){}},setAttribute(k,v){this[k]=String(v);},
+   showModal(){this.open=true;},querySelector(){return {};},focus(){}
+  }));
+  return nodes.get(id);
+ }
+ const info={folder:'D:/records',custom:true,auto:true,history:false,count:1,bytes:100};
+ const off={account:true,session:false,traffic:true},on={...off,account:false,session:true};
+ let fail=false;
+ const events=new EventTarget();
+ const ctx={AbortSignal,Event,document:{getElementById:get},
+  addEventListener:events.addEventListener.bind(events),dispatchEvent:events.dispatchEvent.bind(events),
+  CodexMonitorI18n:{translate:s=>s},async fetch(url,{body}){
+   const data=JSON.parse(body);
+   if(url==='/api/settings')return {ok:!fail,json:async()=>data.enabled?on:off};
+   actions.push(data.action);
+   return {ok:true,json:async()=>({info})};
+  }};
+ vm.runInNewContext(fs.readFileSync(new URL('./settings-ui.js',import.meta.url),'utf8'),ctx);
+ const update=ctx.CodexMonitorSettings.update,flush=()=>new Promise(resolve=>setImmediate(resolve));
+ const check=disabled=>{
+  assert.equal(get('backup-settings')['aria-disabled'],String(disabled));
+  for(const key of ['browse','default','auto','history'])assert.equal(get('backup-'+key).disabled,disabled,key);
+  assert.equal(get('backup-folder').textContent,info.folder);
+  assert.equal(get('backup-auto').checked,true);
+  assert.equal(get('backup-history').checked,false);
+  assert.equal(get('quota-save').disabled,false);
+ };
+ update(off,true);
+ get('settings-open').dispatchEvent(new Event('click'));
+ await flush();
+ check(true);
+ for(const id of ['backup-browse','backup-default'])get(id).dispatchEvent(new Event('click'));
+ for(const id of ['backup-auto','backup-history'])get(id).dispatchEvent(new Event('change'));
+ events.dispatchEvent(new Event('codex-monitor-language-change'));
+ check(true);
+ assert.deepEqual(actions,['status']);
+ update(on,true);
+ check(false);
+ const session=get('pref-session');
+ session.checked=false;
+ session.dispatchEvent(new Event('change'));
+ await flush();
+ check(true);
+ session.checked=true;
+ session.dispatchEvent(new Event('change'));
+ check(true);
+ const consent=get('usage-consent');
+ consent.dispatchEvent(new Event('close'));
+ await flush();
+ check(true);
+ session.checked=true;
+ session.dispatchEvent(new Event('change'));
+ consent.returnValue='enable';
+ consent.dispatchEvent(new Event('close'));
+ await flush();
+ check(false);
+ fail=true;
+ session.checked=false;
+ session.dispatchEvent(new Event('change'));
+ await flush();
+ check(false);
+ update(null,false);
+ assert.equal(get('backup-history').disabled,true);
+ update(off,true);
+ check(true);
+ get('quota-save').dispatchEvent(new Event('click'));
+ await flush();
+ assert.deepEqual(actions,['status','save']);
+ check(true);
+});
 
 test('all eight collection combinations survive restart without changing sibling settings',async t=>{
  const home=createHome(t),settings=new MonitorSettings(home,{});

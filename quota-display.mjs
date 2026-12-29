@@ -7,6 +7,25 @@ import {estimateTotals} from './quota-actual.mjs';
 // Store final per-row values, not prompts, raw samples or official readings.
 const limit=10000;
 const valid=n=>Number.isFinite(n)&&n>=0;
+
+// Only a contiguous block can share a cell. For a page cut through it,
+// carry the full estimate but clip the row span to the loaded fragment.
+export function quietPageGroup(shown,shares,conditional,offset,length){
+ if(!length || !(conditional?.ids.length>1) || conditional.values?.length)return;
+ const ids=new Set(conditional.ids),count=ids.size;
+ if(count!==conditional.ids.length)return;
+ const start=shown.findIndex(t=>ids.has(t.key));
+ if(start<0 || start+count>shown.length)return;
+ const first=Math.max(start-offset,0),span=Math.min(start+count-offset,length)-first;
+ if(span<=0 || span===count)return;
+ const members=shown.slice(start,start+count);
+ if(!members.every(t=>ids.delete(t.key)))return;
+ const {estimate:percent,known,incomplete}=estimateTotals(members,shares);
+ const estimate=known && (known<count || incomplete)?
+  {subtotal:percent,known,incomplete}:{percent,pending:!known && members.some(t=>shares.get(t.key)?.pending)};
+ return {first,span,estimate};
+}
+
 const name=s=>typeof s==='string'&&/^[\w.:-]{1,200}$/.test(s);
 const code=s=>typeof s==='string'&&/^[a-z-]{1,32}$/.test(s);
 function delta(d){
@@ -31,9 +50,9 @@ function details(row){
     ...(e.stoppedZero?{stoppedZero:true}:{}),...(Number.isSafeInteger(e.workers)?{workers:e.workers}:{})}:null};
 }
 
-function group(source,scope,rows){
+function group(source,scope,rows,single=false){
  if(!name(source)||typeof scope!=='string'||!/^[a-f0-9]{64}$/.test(scope)||
-    !Array.isArray(rows)||rows.length<2||rows.length>limit)return;
+    !Array.isArray(rows)||rows.length<(single?1:2)||rows.length>limit)return;
  const members=[],seen=new Set();
  let first=Infinity,last=0;
  for(const row of rows){
@@ -53,7 +72,19 @@ function stamp(p,g){
  const {fromAt,toAt,actual}=g.proof;
  return createHash('sha256').update(JSON.stringify([p.source,p.scope,p.createdAt,p.grouped,
   p.cycle,p.asOf,p.status,p.percent,fromAt,toAt,actual,
-  g.rows.map(r=>[r.turnId,r.startAt,r.endAt,r.status])])).digest('hex');
+  g.rows.map(r=>[r.turnId,r.startAt,r.endAt,r.status]),
+  ...(g.proof.history?[g.proof.history,g.proof.first]:[])])).digest('hex');
+}
+// Include the effective interval after linked worker activity. A recovered
+// child or changed end must invalidate an earlier display proof.
+function shape(g,family){
+ const {fromAt,toAt}=g.proof;
+ const items=family.filter(t=>t.start<toAt&&(t.end??Infinity)>fromAt);
+ if(items.length!==g.rows.length||items.some(t=>t.unlinked||t.start<fromAt||t.end==null||
+    t.end>toAt||!['completed','terminated','ended'].includes(t.status)))return;
+ const keys=new Set(items.map(t=>t.key));
+ if(g.rows.some(r=>!keys.has(g.source+':'+r.turnId)))return;
+ return createHash('sha256').update(JSON.stringify(items.map(t=>[t.key,t.start,t.end,t.status]).sort())).digest('hex');
 }
 function restoreProof(g,proof){
  const {asOf,fromAt,toAt,actual,stamp:hash}=proof??{};
@@ -61,6 +92,10 @@ function restoreProof(g,proof){
     !/^[a-f0-9]{64}$/.test(hash)||g.rows.some((r,i)=>r.startAt<fromAt||r.endAt>toAt||
       i>0&&r.startAt>g.rows[i-1].startAt))return false;
  g.proof={asOf,fromAt,toAt,actual,stamp:hash};
+ if(proof.history){
+  if(!/^[a-f0-9]{64}$/.test(proof.history)||!valid(proof.first)||proof.first>asOf)return false;
+  Object.assign(g.proof,{history:proof.history,first:proof.first});
+ }
  return true;
 }
 const ownerKey=g=>g.source+':'+g.rows[0].turnId;
@@ -76,7 +111,7 @@ export class DisplayGroups {
   const raw=journal?.readDisplay?.()??[];
   let count=0;
   for(const entry of raw){
-   const g=entry&&group(entry.source,entry.scope,entry.rows);
+   const g=entry&&group(entry.source,entry.scope,entry.rows,!!entry.proof?.history);
    if(!g||g.until<now||g.rows.some(r=>r.endAt>now)||count+g.rows.length>limit)continue;
    if('proof' in entry){
     if(!restoreProof(g,entry.proof))continue;
@@ -118,7 +153,7 @@ export class DisplayGroups {
   const retained=[],missing=new Set();
   if(!active||active.provisional||active.stale||!this.settled.size)return {retained,missing};
   for(const g of this.settled.values()){
-   if(g.source!==source||g.scope!==active.scope||now>g.until)continue;
+   if(g.proof.history||g.source!==source||g.scope!==active.scope||now>g.until)continue;
    if(now<=g.freeze&&g.rows.every(r=>tasks.has(source+':'+r.turnId)))continue;
    const {fromAt,toAt,asOf}=g.proof;
    if(fromAt<from||toAt>through)continue;
@@ -134,7 +169,10 @@ export class DisplayGroups {
     if(latest.asOf===asOf&&[...keys].some(k=>!tasks.has(k)))for(const k of keys)missing.add(k);
     continue;
    }
-   if(now<=g.freeze||!g.rows.some(r=>tasks.get(source+':'+r.turnId).boundaryOnly))continue;
+   if(now<=g.freeze||!g.rows.some(r=>{
+    const task=tasks.get(source+':'+r.turnId);
+    return task.boundaryOnly || task.historyClipped && active.status==='partial' && latest.status==='available';
+   }))continue;
    const members=family.filter(t=>t.start<toAt&&(t.end??Infinity)>fromAt);
    if(members.length!==keys.size||members.some(t=>!keys.has(t.key)||t.unlinked||
       t.start<fromAt||t.end==null||t.end>toAt||!['completed','terminated','ended'].includes(t.status)))continue;
@@ -147,14 +185,35 @@ export class DisplayGroups {
 
  // Capture only accepted, contiguous totals before pagination. A later
  // task cannot extend a frozen group or turn a reference into a charge.
- capture({now,source,active,periods,ordered,comparisons,reference,describe,estimates}){
+ capture({now,source,active,periods,ordered,comparisons,reference,describe,estimates,restored,witnesses,family}){
   if(!active||active.provisional||active.stale)return;
   const ref=periods.at(-1).summary.reference;
   let dirty=false;
   for(let i=0;i<ordered.length;i++){
    const t=ordered[i],key=t.key,cmp=comparisons.get(key);
    const owner=cmp??(ref?.assigned&&ref.anchorId===key?ref:null);
-   if(!(owner?.count>1)||!(owner.actual>0)||owner.unconfirmed)continue;
+   // Never use the current reading as proof for a replayed total. Bind the
+   // result to the original verified cutoff while it can still be replayed.
+   const witness=witnesses?.get(key);
+   if(witness && owner?.count && owner.actual>0 && this.journal?.writeDisplay){
+    const {point,first}=witness;
+    const saved=this.settled.get(key);
+    if(saved?.scope===active.scope&&now>saved.freeze)continue;
+    const members=ordered.slice(i,i+owner.count);
+    if(members.length!==owner.count||members.some(m=>m.start<now-quotaRetention||
+       comparisons.get(m.key)?.anchorId!==key))continue;
+    const {fromAt,toAt,actual}=owner;
+    const g=group(source,active.scope,members.map(describe),true);
+    if(!g||toAt>point.asOf||point.scope!==active.scope)continue;
+    g.proof={asOf:point.asOf,fromAt,toAt,actual,first:saved?.proof.history?
+     Math.min(first,saved.proof.first):first};
+    g.proof.history=shape(g,family);
+    if(!g.proof.history)continue;
+    g.proof.stamp=stamp(point,g);
+    if(saved?.proof.stamp!==g.proof.stamp&&this.remember(g,false))dirty=true;
+    continue;
+   }
+   if(restored?.has(key)||!(owner?.count>1)||!(owner.actual>0)||owner.unconfirmed||owner.direction==='crossCycle')continue;
    const saved=this.settled.get(key);
    if(saved&&saved.scope===active.scope&&now>saved.freeze)continue;
    const members=ordered.slice(i,i+owner.count);
@@ -180,6 +239,23 @@ export class DisplayGroups {
    if(this.remember(g,false))dirty=true;
   }
   if(dirty)this.save();
+ }
+
+ // Consult compact evidence only once the first supporting observation
+ // has expired. A missing receipt inside normal retention is still a gap.
+ history(source,raw,family,tasks,now){
+  const list=raw.readings(source),active=raw.active.get(source),verified=[];
+  for(const g of this.settled.values()){
+   if(g.source!==source||!g.proof.history||g.scope!==active.scope||g.until<now||
+      g.proof.first>=now-quotaRetention)continue;
+   const p=list.findLast(r=>r.asOf===g.proof.asOf);
+   if(!p||!p.cycle||p.provisional||p.stale||p.scope!==active.scope||
+      p.createdAt!==active.createdAt||p.grouped!==active.grouped||
+      stamp(p,g)!==g.proof.stamp||shape(g,family)!==g.proof.history||
+      !g.rows.every(r=>matches(tasks.get(source+':'+r.turnId),r)))continue;
+   verified.push({g,point:p});
+  }
+  return verified;
  }
 
  project(input){
@@ -222,7 +298,7 @@ export class DisplayGroups {
    const {estimate:percent,known,incomplete}=estimateTotals(shown.slice(i,i+owner.count),shares);
    owner.estimate={percent,known,incomplete};
   }
-  return {shown,header,extra,render:t=>{
+  return {shown,header,extra,shares,render:t=>{
    if(!extra.has(t.key))return render(t);
    const row={...render(t),...saved.get(t.key),weeklyComparison:extra.get(t.key),
     weeklyActual:{status:'unknown',reason:'incomplete',percent:null}};

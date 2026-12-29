@@ -12,6 +12,8 @@ const out=path.join(import.meta.dirname,'images');fs.mkdirSync(out,{recursive:tr
 const profile=fs.mkdtempSync(path.join(os.tmpdir(),'codex-monitor-docs-')),demo=await startDemo();
 const child=spawn(edge,['--headless=new','--hide-scrollbars','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--remote-debugging-port=0','--remote-allow-origins=http://localhost',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
 const quotaOnly=process.argv.includes('--quota-only');
+const releaseOnly=process.argv.includes('--release-only');
+let screenshots=0;
 const version=fs.readFileSync(path.join(import.meta.dirname,'../VERSION'),'utf8').trim();
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));let ws,seq=0;const pending=new Map(),errors=[],remote=[];
 try{
@@ -23,6 +25,8 @@ try{
  await send('Page.enable');await send('Runtime.enable');await send('Network.enable');await send('Emulation.setDeviceMetricsOverride',{width:820,height:1100,deviceScaleFactor:1,mobile:false});
  const rect=selector=>run(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height,scale:1};})()`);
  async function shot(name,selector){
+  if(releaseOnly&&!/^(dashboard|overview|quota-expanded|settings|updates|quota-save|backup-settings|quota-history)-/.test(name))return;
+  screenshots++;
   const clip=typeof selector==='string'?await rect(selector):selector??await run('({x:0,y:0,width:innerWidth,height:document.documentElement.scrollHeight})');
   clip.scale=2;
   const result=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});fs.writeFileSync(path.join(out,name),Buffer.from(result.data,'base64'));return clip;}
@@ -78,13 +82,15 @@ try{
   assert.equal(await run("document.querySelectorAll('#session-list [role=option]').length"),1);
   await run("document.querySelector('#sessions').click()");
   const task=await rect('#task-panel');
+  assert.ok(await run("document.querySelector('#task-panel').innerText.includes('high')"));
   await shot('dashboard-'+suffix+'.png',{x:0,y:0,width:820,height:Math.floor(task.y+task.height+10)});
   await run(`document.querySelector('#retries-toggle').click();for(const b of document.querySelectorAll('#events .event-toggle'))if(b.getAttribute('aria-expanded')==='false')b.click();`);await sleep(150);
-  assert.equal(demo.checks,language==='en'?2:0,'page load must not check updates');
+  assert.equal(demo.checks,language==='en'&&!releaseOnly?2:0,'page load must not check updates');
   const overflow=await run('({page:document.documentElement.scrollWidth>innerWidth,panels:[...document.querySelectorAll(".panel")].filter(n=>!n.hidden).length})');assert.equal(overflow.page,false);assert.equal(overflow.panels,7);
   await shot('overview-'+suffix+'.png');await shot('connections-'+suffix+'.png','#tools-panel');await shot('traffic-'+suffix+'.png','#network-panel');await shot('quota-expanded-'+suffix+'.png','#quota-panel');
   await run(`document.querySelector('#quota-panel .panel-toggle').click()`);await shot('quota-collapsed-'+suffix+'.png','#quota-panel');await run(`document.querySelector('#quota-panel .panel-toggle').click();document.getElementById('settings-open').click()`);
-  await waitFor("document.querySelector('#settings-dialog').open && document.querySelector('#pref-session').checked");
+  await send('Emulation.setDeviceMetricsOverride',{width:820,height:1700,deviceScaleFactor:1,mobile:false});
+  await waitFor("document.querySelector('#settings-dialog').open && document.querySelector('#pref-session').checked && !document.querySelector('#backup-auto').disabled");
   const fits="Array.from(document.querySelectorAll('#settings-dialog,.prefs-body,.pref-row')).every(n=>n.scrollWidth<=n.clientWidth+1)";
   assert.equal(await run(fits),true);
   if(language==='en')assert.equal(await run("!/[\\u3400-\\u9fff]/.test(document.querySelector('#settings-dialog').innerText.replace('中文',''))"),true);
@@ -100,6 +106,7 @@ try{
    for(const field of fields){assert.deepEqual(field,fields[0]);assert.ok(field.centered&&field.aligned&&field.fits);}
   };
   await checkControls();
+  assert.ok(await run("document.querySelector('.prefs-body').scrollHeight<=document.querySelector('.prefs-body').clientHeight+1"));
   await shot('settings-'+suffix+'.png','#settings-dialog');
   await run("document.querySelector('#panel-order-toggle').click()");await sleep(100);await checkControls();
   // Show where panel ordering lives and keep the display controls in view.
@@ -107,8 +114,34 @@ try{
   assert.ok(view.y>=dialog.y && view.y+view.height<=dialog.y+dialog.height,'Panel order must fit inside Settings');
   await shot('arrange-'+suffix+'.png',{x:dialog.x+1,y:view.y-10,width:dialog.width-2,height:view.height+20});
   await run("document.querySelector('#settings-close').click()");await waitFor("document.querySelector('#panel-order-settings').hidden");
+  await send('Emulation.setDeviceMetricsOverride',{width:820,height:1100,deviceScaleFactor:1,mobile:false});
   // Capture the action itself. A simulated release date is not a publication.
   await shot('updates-'+suffix+'.png','.update-section');
+  // Use real UI events and a local, in-memory backup fixture in both languages.
+  await run("document.querySelector('#quota-save').click()");
+  await waitFor("!document.querySelector('#quota-save').disabled && !document.querySelector('#quota-save-message').hidden && !document.querySelector('#quota-save-message').classList.contains('backup-error')");
+  const quota=await rect('#quota-panel'),history=await rect('#quota-history-panel');
+  await shot('quota-save-'+suffix+'.png',{...quota,height:history.y-quota.y-3});
+  await run("document.querySelector('#settings-open').click()");
+  await waitFor("document.querySelector('#backup-summary').textContent.includes('6.13 MiB') && !document.querySelector('#backup-auto').disabled");
+  for(const id of ['backup-auto','backup-history']){
+   await run(`document.getElementById('${id}').click()`);
+   await waitFor(`document.getElementById('${id}').checked && !document.getElementById('${id}').disabled`);
+  }
+  await run("document.getElementById('backup-settings').scrollIntoView({block:'center'})");
+  await sleep(160);
+  const backup=await rect('#backup-settings');
+  assert.ok(await run(fits));
+  await shot('backup-settings-'+suffix+'.png',{x:backup.x-20,y:backup.y-14,width:backup.width+40,height:backup.height+24});
+  await run("document.querySelector('#settings-close').click();localStorage.setItem('codex-monitor-table-height-quota-panel','560')");
+  await send('Page.reload');
+  await waitFor("document.querySelectorAll('#quota-history tr').length===7 && document.querySelector('#quota-actual-sum').textContent.includes('2.73%')");
+  assert.ok(await run("['#quota-table-scroll','#quota-round-table'].every(s=>{const n=document.querySelector(s);return n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1;})"));
+  await shot('quota-history-'+suffix+'.png','#quota-panel');
+  await fetch(demo.url+'/demo/reset-backups');
+  if(releaseOnly)continue;
+  await run("localStorage.setItem('codex-monitor-table-height-quota-panel','200')");
+  await send('Page.reload');await waitFor("document.querySelectorAll('#quota-history tr').length===5");
   await run("document.querySelector('#update-check').click()");await waitFor('!document.querySelector("#update-details").hidden');const sample=await run("document.querySelector('#update-status').textContent");
   const shownVersion=await run("document.querySelector('#app-version').textContent.match(/v[0-9.]+/)[0]");
   assert.ok(sample.includes(shownVersion));
@@ -145,7 +178,7 @@ try{
   }
  }
  assert.deepEqual(errors,[],'browser exceptions');assert.deepEqual(remote,[],'documentation fixture must stay local');
- console.log(JSON.stringify({screenshots:quotaOnly?2:24,animations:quotaOnly?0:2,updateChecks:demo.checks,browserErrors:errors.length,remoteRequests:remote.length}));
+ console.log(JSON.stringify({screenshots,animations:quotaOnly||releaseOnly?0:2,updateChecks:demo.checks,browserErrors:errors.length,remoteRequests:remote.length}));
  await send('Browser.close');
 }finally{
  ws?.close();if(child.exitCode===null){child.kill();await Promise.race([new Promise(resolve=>child.once('exit',resolve)),sleep(3000)]);}await new Promise(resolve=>demo.server.close(resolve));

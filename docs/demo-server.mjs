@@ -52,9 +52,16 @@ export async function startDemo(){
  const epoch=Date.now(), exampleTime=new Date(2026,11,16,14,30,10).getTime();
  const clock=()=>exampleTime+(Date.now()-epoch);
  const started=clock()-195000;let returned=false,returnedAt=null,checks=0,language='zh-CN',updateError=false,subagents=false;
+ // Exercise the real controls against an in-memory example. Never open a
+ // directory picker or read or write the user's quota data from this server.
+ const defaults={folder:'C:\\Users\\Demo\\.codex\\codex-runtime-monitor\\quota-backups',
+  count:0,bytes:0,last:null,auto:false,history:false,custom:false};
+ const backups={...defaults};
  const words=(zh,en)=>language==='en'?en:zh;
  function snapshot(params){
   const now=clock(),s={...blankState('demo-session'),title:words('演示：排查连接并验证修改','Demo: investigate a connection and verify changes'),model:'gpt-6.3-astra',effort:'high',turnId:'demo-turn',taskTitle:'任务：'+words('检查连接记录，修复问题并运行验证','Inspect connection records, fix the issue and run verification'),status:'running',startedAt:started,firstReplyAt:started+4000,lastActivityAt:now-2000,lastAction:words('正在运行验证','Running verification'),retries:2,failures:1,fallbacks:1,requestBytes:124000,pending:returned?[]:[{id:'verify',label:words('本地命令','Local command'),startedAt:started+160000}],plan:[{step:words('检查连接记录','Inspect connection records'),status:'completed'},{step:words('修复并验证','Apply and verify the fix'),status:'inProgress'},{step:words('整理检查结果','Summarize findings'),status:'pending'}]};
+  s.reasoningMode='fixed';
+  s.reasoningEffort=s.effort;
   const op=(id,label,start,duration,status='returned',parent)=>({key:'call:'+id,callId:id,parentCallId:parent,at:started+start,startedAt:started+start,endedAt:duration===null?null:started+start+duration,toolLabel:label,label,operation:true,status,durationMs:duration,kind:status==='failed'?'warning':'tool'});
   s.events=[{key:'start',at:started,kind:'start',label:'任务开始'},op('read',words('检索或读取文件','Search or read files'),6000,543),
    {key:'retry1',at:started+12000,label:'连接重试',kind:'warning',connectionType:'retry',detail:'等待 500 毫秒后重试'},
@@ -69,7 +76,7 @@ export async function startDemo(){
   if(subagents){
    const childStart=started+15000,childEnd=childStart+77000;
    const child={...blankState('demo-qa'),turnId:'qa-turn',isWorkAgent:true,spawnCallId:'dispatch',
-    taskTitle:'子任务 qa',model:'gpt-6.2-sol',effort:'xhigh',status:'completed',startedAt:childStart,endedAt:childEnd,
+    taskTitle:'子任务 qa',model:'gpt-6.2-sol',effort:'xhigh',reasoningMode:'fixed',reasoningEffort:'xhigh',status:'completed',startedAt:childStart,endedAt:childEnd,
     events:[{key:'start',at:childStart,kind:'start',label:'任务开始'},op('inspect',words('核对记录','Check records'),20000,920)]};
    Object.assign(s,{id:'demo-parent',title:words('核对记录','Check records'),taskTitle:'任务：'+words('核对记录','Check records'),
     turnId:'parent-turn',model:'gpt-6.3-astra',status:'completed',endedAt:childEnd+4000,lastActivityAt:childEnd+4000,
@@ -106,6 +113,15 @@ export async function startDemo(){
   }
   pair(1,'forward',previousEnd,toAt,after-before);
   pair(3,'initial',rollingEdges(firstAt).oldEdge,previousEnd,before);
+  if(backups.history){
+   const older=time(10,0)-12*86400000;
+   examples.push(
+    [words('检查连接日志','Check logs'),older+3600000,0,0.19,26300,18400,870],
+    [words('复核代理设置','Review proxy'),older,1,0.48,49100,36800,1890]
+   );
+   pair(5,'initial',older,older+4200000,0.63);
+   groups.get('turn-5').retained=true;
+  }
   const rounds=examples.map(([title,startAt,week,share,input,cached,output],i)=>({
    id:'turn-'+i,title,status:i?'completed':'running',startAt,endAt:i?startAt+600000:null,
    fiveHour:{reason:'unavailable'},weekly:{percent:week},weeklyEstimate:{percent:share},
@@ -119,7 +135,7 @@ export async function startDemo(){
   return {serverNow:now,lastCheckedAt:now,pollMs:4,source:'本机会话 JSONL + 只读 SQLite',discoveryError:null,
    latestSessionId:s.id,internalSessionCount:3,subtaskSessionCount:1,sessions,state:s,turns:[],
    settings:{account:true,session:true,traffic:true,locked:{}},
-   quota:{windows:{fiveHour:{available:false},weekly:window(84,132)},rounds,refreshAvailable:true,
+   quota:{windows:{fiveHour:{available:false},weekly:window(84,132)},rounds,refreshAvailable:true,archive:backups.history,
     turnTotals:totals,official:{enabled:true,status:'partial',percent:after,asOf,fetchedAt,grouped:true,
      table:{fromAt,toAt,count:4},rolling:{forward:1,reverse:0,initial:1}}},
    network:{scope:'codex-proxy',status:'ready',sampledAt:now,...stats,processes:[{id:'4242:demo',pid:4242,running:true,status:'ready',...stats}]}};
@@ -127,7 +143,22 @@ export async function startDemo(){
  const server=http.createServer((req,res)=>{
   const u=new URL(req.url,'http://127.0.0.1');const json=value=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
   if(u.pathname==='/demo/config'){language=u.searchParams.get('lang')==='en'?'en':'zh-CN';returned=u.searchParams.get('returned')==='1';returnedAt=returned?clock():null;subagents=u.searchParams.get('subagents')==='1';updateError=u.searchParams.get('updateError')==='1';return json({checks});}
+  if(u.pathname==='/demo/reset-backups'){Object.assign(backups,defaults);return json({});}
   if(u.pathname==='/api/state')return json(snapshot(u.searchParams));
+  if(u.pathname==='/api/quota/backup'){
+   let body='';
+   req.on('data',chunk=>{if(body.length<256)body+=chunk;});
+   req.on('end',()=>{
+    let command;
+    try{command=JSON.parse(body);}catch{return json({info:backups});}
+    const {action,value}=command??{};
+    if(action==='save')Object.assign(backups,{folder:'D:\\Codex\\Quota backups',
+     count:8,bytes:6422528,last:exampleTime,custom:true});
+    if((action==='history'||action==='auto')&&typeof value==='boolean')backups[action]=value;
+    json({info:backups,saved:action==='save'});
+   });
+   return;
+  }
   if(u.pathname==='/api/version')return json({version});
   if(u.pathname==='/api/update/check'){checks++;return json(updateError?{ok:false,error:'timeout'}:{ok:true,current:version,latest,comparison:compareVersions(latest,version),publishedAt:'2026-12-08T00:00:00Z',url:'https://github.com/ClencyX/codex-runtime-monitor/releases/latest'});}
   if(u.pathname==='/api/network-history'){

@@ -46,7 +46,8 @@
   <div id="quota-panel-body" class="panel-body">
    <div id="quota-five" class="quota-window"><div class="quota-balance"><span data-i18n="5小时额度剩余">5小时额度剩余</span><strong id="quota-five-value" class="mono">—</strong></div><progress id="quota-five-progress" max="100" value="0" aria-label="5小时额度剩余" data-i18n-aria-label="5小时额度剩余"></progress><div class="quota-window-meta"><span id="quota-five-countdown"></span><span id="quota-five-updated"></span></div></div>
    <div class="quota-window"><div class="quota-balance"><span data-i18n="周额度剩余">周额度剩余</span><strong id="quota-week-value" class="mono">—</strong></div><progress id="quota-week-progress" max="100" value="0" aria-label="周额度剩余" data-i18n-aria-label="周额度剩余"></progress><div class="quota-window-meta"><span id="quota-week-countdown"></span><span id="quota-week-updated"></span></div></div>
-   <div class="quota-meta"><span id="quota-status" role="status" data-i18n="等待额度数据">等待额度数据</span><button id="quota-refresh" class="events-order" type="button" data-i18n="刷新额度" title="通过本机Codex查询官方额度，不调用模型" data-i18n-title="通过本机Codex查询官方额度，不调用模型">刷新额度</button></div>
+   <div class="quota-meta"><span id="quota-status" role="status" data-i18n="等待额度数据">等待额度数据</span><div class="quota-actions"><button type="button" class="events-order" id="quota-save" data-i18n="另存额度记录" disabled>另存额度记录</button><button id="quota-refresh" class="events-order" type="button" data-i18n="刷新额度" title="通过本机Codex查询官方额度，不调用模型" data-i18n-title="通过本机Codex查询官方额度，不调用模型">刷新额度</button></div></div>
+   <p id="quota-save-message" role="status" aria-live="polite" hidden></p>
    <div id="quota-notice" class="notice quota-notice" hidden role="status"></div>
    <div class="quota-history" id="quota-history-panel">
 <div class="quota-history-heading"><h3 data-i18n="当前会话每轮记录">当前会话每轮记录</h3>
@@ -62,7 +63,7 @@
      <th scope="col" id="quota-five-column" data-i18n="5h消耗">5h消耗</th>
      <th scope="col" data-i18n="周额度消耗">周额度消耗</th>
      <th scope="col" class="quota-estimate" id="quota-estimate-heading"><span data-i18n="预估周耗≈">预估周耗≈</span><small class="quota-stat" id="quota-estimate-sum"></small></th>
-     <th scope="col" class="quota-actual" id="quota-actual-heading"><span data-i18n="实际周耗">实际周耗</span><small class="quota-stat" id="quota-actual-sum"></small></th>
+     <th scope="col" class="quota-actual" id="quota-actual-heading"><span id="quota-actual-label" data-i18n="实际周耗">实际周耗</span><small class="quota-stat" id="quota-actual-sum"></small></th>
      <th scope="col" class="quota-token" data-i18n="输入" title="输入 Token，含缓存输入" data-i18n-title="输入 Token，含缓存输入">输入</th>
      <th scope="col" class="quota-token" data-i18n="输出" title="输出 Token，含推理输出" data-i18n-title="输出 Token，含推理输出">输出</th>
      <th scope="col" class="quota-token" data-i18n="缓存" title="命中缓存的输入 Token，已计入输入" data-i18n-title="命中缓存的输入 Token，已计入输入">缓存</th>
@@ -156,6 +157,27 @@
     <input type="checkbox" class="pref-switch" role="switch" id="pref-traffic" aria-describedby="hint-traffic lock-traffic" disabled>
    </div>
    <p id="pref-message" role="status" aria-live="polite" hidden></p>
+  </section>
+  <section id="backup-settings" aria-labelledby="prefs-backup" aria-disabled="true">
+   <h3 id="prefs-backup" data-i18n="额度记录备份">额度记录备份</h3>
+   <div class="backup-location">
+    <label for="backup-folder" data-i18n="账户额度记录备份存储位置">账户额度记录备份存储位置</label>
+    <div class="backup-actions"><button type="button" id="backup-browse" class="events-order" data-i18n="浏览…" disabled>浏览…</button><button type="button" id="backup-default" class="prefs-link" hidden data-i18n="恢复默认位置">恢复默认位置</button></div>
+    <output id="backup-folder" dir="auto"></output>
+    <p id="backup-summary"></p>
+    <p data-i18n="此位置用于保存和读取所有会话的额度记录。ZIP 未加密，含会话标识、时间和用量。">此位置用于保存和读取所有会话的额度记录。ZIP 未加密，含会话标识、时间和用量。</p>
+   </div>
+   <div class="pref-row">
+    <div><label for="backup-auto" data-i18n="程序启动后自动备份额度记录">程序启动后自动备份额度记录</label>
+     <p id="backup-auto-hint" data-i18n="启动和跨日清理前自动保存。数据未变时跳过，备份长期保留。">启动和跨日清理前自动保存。数据未变时跳过，备份长期保留。</p></div>
+    <input type="checkbox" class="pref-switch" role="switch" id="backup-auto" aria-describedby="backup-auto-hint" disabled>
+   </div>
+   <div class="pref-row">
+    <div><label for="backup-history" data-i18n="结合备份数据计算额度">结合备份数据计算额度</label>
+     <p id="backup-history-hint" data-i18n="显示全部可用历史。备份越多，加载和计算耗时越长，内存占用越高。关闭后恢复原范围。">显示全部可用历史。备份越多，加载和计算耗时越长，内存占用越高。关闭后恢复原范围。</p></div>
+    <input type="checkbox" class="pref-switch" role="switch" id="backup-history" aria-describedby="backup-history-hint" disabled>
+   </div>
+   <p id="backup-message" role="status" aria-live="polite" hidden></p>
   </section>
   <section aria-labelledby="prefs-view">
    <h3 id="prefs-view" data-i18n="界面与提醒">界面与提醒</h3>

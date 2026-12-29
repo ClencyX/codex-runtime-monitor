@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import {StringDecoder} from 'node:string_decoder';
+import {compressedLog,readCompressed} from './compressed-log.mjs';
 import {inheritedStart,taskTransition} from './monitor-core.mjs';
 import {QuotaReader} from './quota-reader.mjs';
 import {boundaryAge, earlyWeeklyResets, endGrace, measureTurn, turnSeries} from './quota-turns.mjs';
 import {reportedEstimate,turnIntervals,weeklyAccounting} from './quota-estimate.mjs';
 import {QuotaJournal,quotaRetention,boundaryRetention} from './quota-journal.mjs';
-import {DisplayGroups} from './quota-display.mjs';
-import {reconcileUsage,finalizeUsage} from './quota-reconcile.mjs';
+import {DisplayGroups,quietPageGroup} from './quota-display.mjs';
+import {QuietInferences,independentWindow,priorPartialWindow,lifetimeSubtotal} from './quota-conditional.mjs';
+import {independentGroup,reconcileUsage,finalizeUsage,crossCycleGroup,historicalGroups,unallocatedWindow} from './quota-reconcile.mjs';
 import {ActualUsage,turnTotals} from './quota-actual.mjs';
 import {inheritedBalance,quietSettlement,postingBlock,quietTime} from './quota-quiet.mjs';
 import {ThreadUsageReader,threadUsageEnabled} from './thread-usage.mjs';
@@ -118,14 +120,18 @@ function markPossibleCrossPostings(ordered,groups,estimates,official,latest,now)
 
 // Quota snapshots are account-wide observations, never per-turn billing data.
 export class QuotaLedger{
- constructor({now=Date.now,since=now(),journal=null,actualEnabled=false,quietMs=quietTime}={}){
+ constructor({now=Date.now,since=now(),journal=null,actualEnabled=false,quietMs=quietTime,archive=false}={}){
+  this.archive=archive;
   this.quietMs=quietMs;
-  this.actual=new ActualUsage(actualEnabled,journal);
+  this.actual=new ActualUsage(actualEnabled,journal,archive?Infinity:quotaRetention);
+  // A verified full scan can still cover task boundaries after turn details expire.
+  this.boundaryComplete=new Set();
   this.now=now;this.since=since;this.journal=journal;this.samples={fiveHour:[],weekly:[]};
   this.parents=new Map();this.index=new Map();
   this.tasks=new Map();this.sources=new Map();this.legacyTokens=new Map();this.gaps=[];this.sequence=0;this.lastBoundary=-Infinity;
   this.keys={fiveHour:new Set(),weekly:new Set()};this.timelines=null;
   this.display=new DisplayGroups(journal,now());
+  this.inferences=new QuietInferences(journal,now());
   journal?.restore(now(),record=>this.restore(record));
  }
  register(entry,persist=true){
@@ -300,14 +306,16 @@ export class QuotaLedger{
   }return out;
  }
  boundaryFloor(now){
+  if(this.archive)return this.since;
   const cutoff=now-quotaRetention;
   if(this.journal?.error)return cutoff;
   return Math.max(now-boundaryRetention,Math.min(cutoff,this.journal?.boundarySince??this.since));
  }
  snapshot(now=this.now(),selected=null,page=null,allowWindow=true,readable=true){
   this.display.expire(now);
+  this.inferences.expire(now);
   this.actual.expire(now);
-  const cutoff=now-quotaRetention;
+  const cutoff=this.archive?this.since:now-quotaRetention;
   let floor=this.boundaryFloor(now);
   if(!this.timelines||this.timelines.oldest<cutoff){
    const balances={},turns={};let oldest=Infinity;
@@ -362,7 +370,8 @@ export class QuotaLedger{
    archived=10000;this.estimates=null;
   }
   floor=Math.max(floor,this.boundaryTruncatedAt??0);
-  if(this.tasks.size-archived>12000){
+  if(this.archive)floor=Math.max(floor,this.journal?.boundarySince??this.since);
+  if(!this.archive&&this.tasks.size-archived>12000){
    const keep=[...this.tasks.values()].filter(t=>!t.boundaryOnly).sort((a,b)=>b.start-a.start).slice(0,10000);
    this.tasks=new Map(keep.map(t=>[t.key,t]));archived=0;
    this.actual.truncatedAt=now;this.estimates=null;
@@ -406,9 +415,9 @@ export class QuotaLedger{
    this.display.checked.add(selected);
    this.recoverDisplay(now,selected);
   }
-  for(const [index,period] of periods.entries()){
+  const settle=(period,index,series,rows=ordered,intervals=selectedTurns)=>{
    const {usage:raw,from,through,historical}=period;
-   const {usage,quiet,held}=quietSettlement(raw,selected,family,this.quietMs);
+   const {usage,quiet,held,stable}=quietSettlement(raw,selected,family,this.quietMs);
    const within=t=>t.start>=from && (t.end??Infinity)<=through;
    // A crossing worker can veto an entire group, even on a different page.
    // Keep it in the evidence, but never allocate the group across the gap.
@@ -416,9 +425,9 @@ export class QuotaLedger{
    // incomplete. Keep them in the live table and out of this replay.
    const at=ready?quiet?.settledAsOf:null;
    const throughCutoff=t=>at==null || t.start<=at;
-   const covered=at==null?ordered:ordered.filter(throughCutoff);
+   const covered=at==null?rows:rows.filter(throughCutoff);
    const visible=from||through<Infinity?covered.filter(t=>within(roots.get(t.key)??t)):covered;
-   const allWork=from||through<Infinity?selectedTurns.filter(t=>t.start<through && (t.end??Infinity)>from):selectedTurns;
+   const allWork=from||through<Infinity?intervals.filter(t=>t.start<through && (t.end??Infinity)>from):intervals;
    const work=at==null?allWork:allWork.filter(throughCutoff);
    const groups=usage.comparisons(work,estimates);
    const summary=usage.summary(selected,work,groups);
@@ -429,9 +438,9 @@ export class QuotaLedger{
    if(readable)usage.rollingComparisons(selected,evidence,estimates,groups,summary,floor);
    const pending=readable?reconcileUsage(usage,selected,evidence,estimates,this.accounting.calibration.byTurn,
     groups,summary,partial?floor:cutoff,ready && partial?eligible:null,from,
-    ready && from?inheritedBalance(periods[index-1],raw,selected,from,family):undefined):null;
+    ready && from?inheritedBalance(series[index-1],raw,selected,from,family):undefined):null;
    const checked=ready?this.display.verified({source:selected,active,from,through,usage,summary,family,tasks:this.tasks,now}):null;
-   if(checked)retained.push(...checked.retained);
+   if(checked && series===periods)retained.push(...checked.retained);
    const result=finalizeUsage({usage,source:selected,groups,summary,turns:evidence,visible,readable,ready:ready&&visible.length===covered.length,
     candidate:eligible,pending,retainedFrom:cutoff,missing:checked?.missing});
    // The displayed batch and its clock always describe the actual query.
@@ -441,12 +450,15 @@ export class QuotaLedger{
    const table=raw.tableSummary(selected,allWork,estimates,groups,held?null:result.reference,Math.max(cutoff,from));
    if(table)summary.table=table;
    if(historical){summary.historical=true;summary.comparison=null;}
-   Object.assign(period,{usage,quiet,within,work,groups,summary,pending,...result});
-  }
+   Object.assign(period,{usage,quiet,stable,receipts:raw.readings(selected),
+    within,work,groups,summary,pending,...result});
+  };
+  periods.forEach(settle);
   // Only the all-turn header includes historical groups. Keep the latest
   // official window, independent comparison and hints scoped to its period.
   const current=periods.at(-1);
-  const {summary:official,groups:comparisons}=current;
+  const {summary:official}=current;
+  let comparisons=current.groups;
   let {reference,anchorId}=current;
   for(const prior of periods.slice(0,-1)){
    for(const [id,g] of prior.groups)comparisons.set(id,g);
@@ -459,7 +471,49 @@ export class QuotaLedger{
    }
   }
   const posting=ready?postingBlock({periods,ordered,turns:family,groups:comparisons,reference,raw:this.actual,source:selected,delay:this.quietMs}):null;
+  const extra=ready && crossCycleGroup({periods,source:selected,raw:this.actual,ordered,turns:family,groups:comparisons,posting,estimates});
+  if(extra)comparisons=new Map([...comparisons,...extra]);
+  const windowInput={raw:this.actual,source:selected,active,family,periods,posting,floor,delay:this.quietMs};
+  const window=ready && independentWindow(windowInput);
+  const priorWindow=ready && !window && comparisons.size<ordered.length?priorPartialWindow(windowInput):null;
+  const replay=ready?historicalGroups({priorWindow,floor,raw:this.actual,source:selected,periods,ordered,turns:family,
+   archived:active?this.display.history(selected,this.actual,family,this.tasks,now):[],
+   groups:comparisons,posting,estimates,settle,independentWindow,delay:this.quietMs,resets:this.timelines.resets,retained,
+   coverage:this.actual.complete.has(selected) || this.boundaryComplete.has(selected) &&
+    active?.createdAt>=floor && active?.createdAt<cutoff}):null;
+  const restored=replay?.extra;
+  if(restored){
+   if(replay.replaceWindow)comparisons=new Map(restored);
+   else comparisons=new Map([...comparisons,...restored]);
+   if(replay.narrowed.size)for(const [key,g] of comparisons){
+    if(replay.narrowed.has(g.anchorId))comparisons.delete(key);
+   }
+   const owners=[...restored.values()].filter(g=>g.count);
+   official.intervals=official.intervals.filter(i=>!owners.some(g=>g.fromAt<=i.fromAt && g.toAt>=i.toAt));
+   if(anchorId && [...reference.members].some(key=>restored.has(key))){
+    official.windowSummary=reference.value;
+    delete official.reference;
+    anchorId=null;
+   }
+  }
+  if(window && !retained.some(g=>(!anchorId || reference.value.actual===g.proof.actual) &&
+     g.rows.some(r=>window.keys.has(selected+':'+r.turnId)))){
+   const enclosing=periods.find(p=>family.every(t=>!window.keys.has(t.key) || p.within(t)));
+   const extra=independentGroup(window,ordered,comparisons,estimates,reference,enclosing?.summary);
+   if(extra){
+    comparisons=new Map([...comparisons,...extra]);
+    if(anchorId){
+     official.windowSummary=reference.value;
+     delete official.reference;
+     anchorId=null;
+    }
+   }
+  }
+  const lifetime=ready && !retained.length && !anchorId &&
+   lifetimeSubtotal({...windowInput,ordered,groups:comparisons});
+  if(lifetime && comparisons.size)comparisons=new Map();
   const waiting=posting?.members.size??0;
+  let unresolved,inferred;
   if(official.reference?.assigned && official.reference.count+waiting!==ordered.length)delete official.reference.assigned;
   const totals=turnTotals(ordered,estimates,comparisons,official.reference,waiting);
   addSettledEstimates(comparisons,estimates);
@@ -486,17 +540,20 @@ export class QuotaLedger{
    };
    const bounds=roots.get(task.key)??task;
    const period=periods.find(p=>p.within(bounds));
-   const weeklyActual=posting?.members.has(task.key)?posting.block:
+   const comparison=comparisons.get(task.key);
+   const weeklyActual=unresolved?.missing.has(task.key) || inferred?.has(task.key)?{status:'unknown',reason:'unallocated',percent:null}:
+    posting?.members.has(task.key)?posting.block:
+    restored?.has(task.key) && comparison.count===1 && !comparison.direction?
+     {status:'available',reason:'available',percent:comparison.actual}:
     readable && !period && bounds.start>=current.waitingFrom?{status:'pending',reason:'pending',percent:null}:
     !period?{status:'unknown',reason:'cycle',percent:null}:
     period.withheld.has(task.key)?{status:'unknown',reason:'incomplete',percent:null}:
     period.pending?.has(task.key)?{status:'pending',reason:'pending',percent:null}:period.usage.measure(bounds,period.work);
-   const comparison=comparisons.get(task.key);
    if(comparison?.direction){
     weeklyActual.reason=comparison.direction;
-    if(comparison.direction==='updated'){weeklyActual.status='unknown';weeklyActual.percent=null;}
+    if(comparison.direction==='updated'||comparison.direction==='crossCycle'){weeklyActual.status='unknown';weeklyActual.percent=null;}
    }
-   if(weeklyActual.reason!=='posting' && weeklyActual.percent==null && !comparisons.has(task.key)){
+   if(!unresolved?.missing.has(task.key)&&weeklyActual.reason!=='posting' && weeklyActual.percent==null && !comparisons.has(task.key)){
     const range=period?.summary.intervals.find(p=>bounds.start<p.toAt && (bounds.end??Infinity)>p.fromAt);
     if(range){weeklyActual.reason='interval';weeklyActual.toAt=range.toAt;}
    }
@@ -507,9 +564,35 @@ export class QuotaLedger{
     ...(comparisons.has(task.key)?{weeklyComparison:comparisons.get(task.key)}:{}),
     tokens:task.tokenSample?.counts??null,fiveHour:delta('fiveHour'),weekly:delta('weekly')};
   };
-  const display=ready&&this.display.project({now,source:selected,active,
-   ordered,tasks:this.tasks,estimates,totals,comparisons,reference,periods,describe,retained});
+  const display=ready&&this.display.project({now,source:selected,active,family,witnesses:replay?.witnesses,
+   ordered,tasks:this.tasks,estimates,totals,comparisons,reference,periods,describe,retained,restored});
+  // A retained subtotal can explain part of the visible window, but is
+  // never an input to the solver or the independent weekly comparison.
+  if(display?.extra){
+   const owners=[...display.extra.values()].filter(g=>g.count);
+   official.intervals=official.intervals.filter(i=>!owners.some(g=>g.fromAt<=i.fromAt&&g.toAt>=i.toAt));
+   if(anchorId&&[...reference.members].some(key=>display.extra.has(key))){
+    official.windowSummary=reference.value;
+    delete official.reference;
+    anchorId=null;
+   }
+  }
   const shown=display?.shown??ordered, render=display?.render??describe;
+  if(ready){
+   const visible=display?.extra?new Map([...comparisons,...display.extra]):comparisons;
+   unresolved=unallocatedWindow(this.actual,selected,family,visible,periods,posting,floor,this.quietMs);
+   if(unresolved?.amount>0)official.unallocated=unresolved.amount;
+   // Resolve conditional amounts over the full view before pagination.
+   // All accounting inputs and settled totals are final here.
+   const conditional=lifetime||this.inferences.project({now,raw:this.actual,source:selected,active,family,
+    groups:visible,periods,posting,floor,delay:this.quietMs,resets:this.timelines.resets,
+    gap:unresolved,shown,render,window:window||priorWindow,
+   complete:this.actual.complete.has(selected)||this.boundaryComplete.has(selected)});
+   if(conditional){
+    official.conditional=conditional;
+    if(lifetime || active.status==='unavailable')inferred=new Set(conditional.ids);
+   }
+  }
   const limit=Number.isSafeInteger(page?.limit)?Math.max(1,Math.min(100,page.limit)):100;
   const offset=Number.isSafeInteger(page?.offset)?Math.max(0,Math.min(page.offset,shown.length-1)):0;
   const rounds=shown.slice(offset,offset+limit).map(render);
@@ -517,6 +600,10 @@ export class QuotaLedger{
   // from the per-turn readings, without fetching or retaining the older rows.
   const leading=rounds[0]?.weeklyComparison?.anchorId;
   const roundPage={offset,limit,total:shown.length};
+  if(page && official.conditional){
+   const quiet=quietPageGroup(shown,display?.shares??estimates,official.conditional,offset,rounds.length);
+   if(quiet)roundPage.quietGroup=quiet;
+  }
   if(page&&offset>0&&leading&&leading!==rounds[0].id){
    const owner=comparisons.get(leading)??display?.extra?.get(leading);
    if(owner?.count>1)roundPage.continuation=owner;
@@ -576,11 +663,12 @@ function quotaMetadata(line){
 }
 
 export class QuotaMonitor{
- constructor(home,{now=Date.now,reader=null,live=false,persist=false,usageReader=null,usageEnabled=live&&threadUsageEnabled(home)}={}){
-  this.home=home;this.now=now;this.journal=persist?new QuotaJournal(home,now()):null;
+ constructor(home,{now=Date.now,reader=null,live=false,persist=false,backup=null,usageReader=null,usageEnabled=live&&threadUsageEnabled(home)}={}){
+  this.home=home;this.now=now;this.journal=persist?new QuotaJournal(home,now(),backup):null;
   this.usageReader=usageReader??(usageEnabled?new ThreadUsageReader(home,{now}):null);
   this.pendingHistory=new Set();this.failedFiles=new Map();this.live=live;this.usageAt=-Infinity;this.usagePending=null;
   this.displayQueue=new Set();
+  this.scanningAtQuery=new WeakSet();
   this.ledger=new QuotaLedger({now,since:this.journal?.since??now(),journal:this.journal,actualEnabled:!!this.usageReader});this.files=new Map();this.busy=false;this.closed=false;this.lastPoll=this.now();this.lastCompletedAt=null;this.errors=0;this.limited=false;
   this.reader=reader??new QuotaReader(home,{enabled:live});this.refreshing=null;this.lastAttempt=0;this.refreshError=null;this.refreshAt=null;
  }
@@ -616,44 +704,56 @@ export class QuotaMonitor{
   const file=this.files.get(id);
   if(file?.complete&&file.scanned&&!file.damaged&&file.latest)return {offset:file.offset,task:file.latest};
  }
+ damagedChunk(cursor){
+  cursor.damaged=true;
+  cursor.latest=null;
+  cursor.coveredFrom=null;
+  if(!cursor.archiveStamp){
+   this.errors++;
+   this.ledger.gap(this.lastPoll,this.now());
+  }
+ }
+ consumeChunk(cursor,chunk,consume,metadataOnly){
+  cursor.offset+=chunk.length;
+  cursor.buffer+=cursor.decoder.write(chunk);
+  let newline;
+  while((newline=cursor.buffer.indexOf('\n'))>=0){
+   const line=cursor.buffer.slice(0,newline);
+   cursor.buffer=cursor.buffer.slice(newline+1);
+   if(cursor.dropping){cursor.dropping=false;continue;}
+   if(metadataOnly&&!quotaMetadata(line))continue;
+   if(!/"(?:event_msg|response_item|token_usage_record|turn_context)"/.test(line))continue;
+   try{
+    const record=JSON.parse(line);
+    if(record.type==='event_msg'&&record.payload){
+     const p=record.payload;
+     if(p.type==='task_started')cursor.inherited=inheritedStart(p,cursor.forkCreatedAt);
+     if(!cursor.inherited)cursor.latest=taskTransition(cursor.latest,p,stamp(record.timestamp))??cursor.latest;
+    }
+    consume(record);
+    // When the head was skipped, a terminal record closes any turn missing its start.
+    if(cursor.coveredFrom===null && record.type==='event_msg' && ['task_complete','task_completed','turn_aborted','turn_failed'].includes(record.payload?.type)){
+     cursor.coveredFrom=stamp(record.timestamp);
+    }
+   }catch{this.damagedChunk(cursor);}
+  }
+  if(cursor.buffer.length>2048 && (cursor.dropping || skipQuotaBody(cursor.buffer.slice(0,1024)) ||
+     metadataOnly&&!quotaMetadata(cursor.buffer) ||
+     /"type"\s*:\s*"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:custom_tool_call_output|function_call_output|image_generation_call)"/.test(cursor.buffer.slice(0,1024)))){
+   cursor.buffer='';cursor.dropping=true;
+  }
+  if(cursor.buffer.length>2097152){
+   const toolOutput=/"type"\s*:\s*"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:custom_tool_call_output|function_call_output)"/.test(cursor.buffer.slice(0,1024));
+   if(!cursor.dropping&&!toolOutput)this.damagedChunk(cursor);
+   cursor.buffer='';cursor.dropping=true;
+  }
+ }
  async readRange(handle,cursor,end,consume,metadataOnly=false){
   while(cursor.offset<end&&!this.closed){
    const bytes=Buffer.alloc(Math.min(131072,end-cursor.offset));
    const {bytesRead}=await handle.read(bytes,0,bytes.length,cursor.offset);
    if(!bytesRead)break;
-   cursor.offset+=bytesRead;
-   cursor.buffer+=cursor.decoder.write(bytes.subarray(0,bytesRead));
-   let newline;
-   while((newline=cursor.buffer.indexOf('\n'))>=0){
-    const line=cursor.buffer.slice(0,newline);
-    cursor.buffer=cursor.buffer.slice(newline+1);
-    if(cursor.dropping){cursor.dropping=false;continue;}
-    if(metadataOnly&&!quotaMetadata(line))continue;
-    if(!/"(?:event_msg|response_item|token_usage_record|turn_context)"/.test(line))continue;
-    try{
-     const record=JSON.parse(line);
-     if(record.type==='event_msg'&&record.payload){
-      const p=record.payload;
-      if(p.type==='task_started')cursor.inherited=inheritedStart(p,cursor.forkCreatedAt);
-      if(!cursor.inherited)cursor.latest=taskTransition(cursor.latest,p,stamp(record.timestamp))??cursor.latest;
-     }
-     consume(record);
-     // When the head was skipped, a terminal record closes any turn missing its start.
-     if(cursor.coveredFrom===null && record.type==='event_msg' && ['task_complete','task_completed','turn_aborted','turn_failed'].includes(record.payload?.type)){
-      cursor.coveredFrom=stamp(record.timestamp);
-     }
-    }catch{cursor.damaged=true;cursor.latest=null;cursor.coveredFrom=null;this.errors++;this.ledger.gap(this.lastPoll,this.now());}
-   }
-   if(cursor.buffer.length>2048 && (cursor.dropping || skipQuotaBody(cursor.buffer.slice(0,1024)) ||
-      metadataOnly&&!quotaMetadata(cursor.buffer) ||
-      /"type"\s*:\s*"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:custom_tool_call_output|function_call_output|image_generation_call)"/.test(cursor.buffer.slice(0,1024)))){
-    cursor.buffer='';cursor.dropping=true;
-   }
-   if(cursor.buffer.length>2097152){
-    const toolOutput=/"type"\s*:\s*"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(?:custom_tool_call_output|function_call_output)"/.test(cursor.buffer.slice(0,1024));
-    if(!cursor.dropping&&!toolOutput){cursor.damaged=true;cursor.coveredFrom=null;this.errors++;this.ledger.gap(this.lastPoll,this.now());}
-    cursor.buffer='';cursor.dropping=true;
-   }
+   this.consumeChunk(cursor,bytes.subarray(0,bytesRead),consume,metadataOnly);
    await new Promise(resolve=>setImmediate(resolve));
   }
  }
@@ -680,27 +780,7 @@ export class QuotaMonitor{
     scan.ledger.observe(id,record,wanted.isGuardianReview);
    },true);
    if(cursor.offset<end || this.closed)return;
-   const cutoff=this.ledger.boundaryFloor(this.now());
-   for(const recovered of scan.ledger.tasks.values()){
-    if(recovered.end!==null && recovered.end<cutoff)continue;
-    let task=this.ledger.tasks.get(recovered.key);
-    if(!task){
-     task={...recovered,tokenSample:null,tokenHistory:null,model:null,rootTurn:null,replayed:false};
-     const latest=this.ledger.sources.get(id);
-     if(!latest || latest.start<=task.start)this.ledger.sources.set(id,task);
-     else if(task.end===null){task.end=latest.start;task.status='unknown';}
-     this.ledger.tasks.set(task.key,task);
-     this.ledger.recordTask({...task,end:null,status:'running'});
-     if(task.end!==null)this.ledger.recordTask(task);
-    }else if((task.end===null||task.status==='unknown')&&recovered.end!==null ||
-             recovered.interrupted&&task.end===recovered.end&&!task.interrupted){
-     Object.assign(task,{end:recovered.end,status:recovered.status,interrupted:recovered.interrupted});
-     this.ledger.recordTask(task);
-    }
-    this.ledger.link(task,recovered.rootTurn,recovered.replayed);
-    if(!task.model)this.ledger.saveModel(task,recovered.model);
-    for(const p of recovered.tokenHistory?.values()??[])this.ledger.saveTokens(task,p.counts,p.origin,p.at);
-   }
+   this.mergeHistory(id,scan.ledger);
    this.pendingHistory.delete(id);
    live.history=null;
    if(cursor.damaged)live.damaged=true;
@@ -725,12 +805,79 @@ export class QuotaMonitor{
    this.pendingHistory.add(id);
   }finally{await handle?.close();}
  }
+ mergeHistory(id,history){
+  const cutoff=this.ledger.boundaryFloor(this.now());
+  for(const recovered of history.tasks.values()){
+   if(recovered.end!==null && recovered.end<cutoff)continue;
+   let task=this.ledger.tasks.get(recovered.key);
+   if(!task){
+    task={...recovered,tokenSample:null,tokenHistory:null,model:null,rootTurn:null,replayed:false};
+    const latest=this.ledger.sources.get(id);
+    if(!latest || latest.start<=task.start)this.ledger.sources.set(id,task);
+    else if(task.end===null){task.end=latest.start;task.status='unknown';}
+    this.ledger.tasks.set(task.key,task);
+    this.ledger.recordTask({...task,end:null,status:'running'});
+    if(task.end!==null)this.ledger.recordTask(task);
+   }else if((task.end===null||task.status==='unknown')&&recovered.end!==null ||
+            recovered.interrupted&&task.end===recovered.end&&!task.interrupted){
+    Object.assign(task,{end:recovered.end,status:recovered.status,interrupted:recovered.interrupted});
+    this.ledger.recordTask(task);
+   }
+   this.ledger.link(task,recovered.rootTurn,recovered.replayed);
+   if(!task.model)this.ledger.saveModel(task,recovered.model);
+   for(const p of recovered.tokenHistory?.values()??[])this.ledger.saveTokens(task,p.counts,p.origin,p.at);
+  }
+ }
+ // Sequential decoding runs outside the poll loop. Publish only a complete
+ // metadata pass, and never replay old account balances into the live feed.
+ async scanArchive(entry,cursor){
+  const history=new QuotaLedger({now:this.now});
+  history.register(entry,false);
+  try{
+   await readCompressed(entry.file,chunk=>{
+    if(this.closed || this.files.get(entry.id)!==cursor)throw new Error('Scan superseded');
+    this.consumeChunk(cursor,chunk,r=>{
+     if(r.type==='event_msg'&&r.payload?.type==='token_count')r.payload.rate_limits=null;
+     history.observe(entry.id,r,entry.isGuardianReview);
+    },true);
+   });
+   if(this.closed||this.files.get(entry.id)!==cursor)return;
+   if(cursor.damaged||cursor.buffer||cursor.dropping||cursor.decoder.lastNeed)throw new Error('Incomplete archive');
+   this.mergeHistory(entry.id,history);
+   cursor.complete=cursor.scanned=true;
+   this.failedFiles.delete(entry.id);
+  }catch{
+   cursor.damaged=true;
+   cursor.retryAt=this.now()+30000;
+  }
+ }
+ readArchive(entry,stat,selected){
+  const stamp=stat.size+':'+stat.mtimeMs;
+  let cursor=this.files.get(entry.id);
+  if(!cursor&&!selected&&(entry.isGuardianReview||entry.mtime<this.ledger.boundaryFloor(this.now())))return;
+  if(cursor?.archiveStamp!==stamp||cursor.retryAt<=this.now()){
+   this.pendingHistory.delete(entry.id);
+   this.ledger.index.delete(entry.id);
+   cursor={...this.cursor(0,entry),archiveStamp:stamp,mtime:stat.mtimeMs};
+   this.files.set(entry.id,cursor);
+  }
+  if(cursor.complete||cursor.loading||cursor.damaged)return;
+  if(!selected&&this.archiveScans>=2)return;
+  this.archiveScans=(this.archiveScans??0)+1;
+  cursor.loading=this.scanArchive(entry,cursor).finally(()=>{this.archiveScans--;cursor.loading=null;});
+ }
  async read(entry,selected=false){
   // A failed first stat has no cursor. Record lineage before I/O so that
   // the missing worker blocks only its own family, including nested workers.
   this.ledger.register(entry);
   let handle;try{
    const stat=await fs.promises.stat(entry.file);let cursor=this.files.get(entry.id);
+   if(compressedLog(entry.file))return this.readArchive(entry,stat,selected);
+   if(cursor?.archiveStamp){
+    this.files.delete(entry.id);
+    this.ledger.index.delete(entry.id);
+    cursor=null;
+   }
    const retry=cursor?.damaged && cursor.offset===stat.size && cursor.mtime!==stat.mtimeMs;
    const fresh=!cursor || retry, truncated=cursor&&stat.size<cursor.offset;
    if(fresh || truncated){
@@ -787,22 +934,33 @@ export class QuotaMonitor{
   }finally{await handle?.close();}
  }
  async poll(entries,selected=null){
-  if(this.busy||this.closed)return;this.busy=true;const at=this.now();this.errors=0;this.limited=entries.filter(e=>!e.isGuardianReview).length>=500||entries.filter(e=>e.isGuardianReview).length>=500;
+  if(this.busy||this.closed)return;this.busy=true;const at=this.now();this.errors=0;
+  // Discovery caps each category independently, newest first. Hitting
+  // a cap outside the retained history cannot displace recent evidence.
+  const floor=this.ledger.boundaryFloor(at),counts=[0,0,0];
+  for(const e of entries)if(!finite(e.mtime)||e.mtime>=floor)
+   counts[e.isGuardianReview?2:e.isWorkAgent?1:0]++;
+  this.limited=counts.some(n=>n>=500);
   if(at-this.lastPoll>10000||at<this.lastPoll)this.ledger.gap(Math.min(at,this.lastPoll),Math.max(at,this.lastPoll));
   if(this.live&&!this.lastCompletedAt&&!this.lastAttempt)this.refresh(false).catch(()=>{});
   try{for(let i=0;i<entries.length&&!this.closed;i+=4)await Promise.allSettled(entries.slice(i,i+4).map(e=>this.read(e,e.id===selected)));if(this.pendingHistory.size&&!this.closed)await this.recover(entries,selected);
    this.ledger.actual.complete.clear();
+   this.ledger.boundaryComplete.clear();
    const {incomplete}=this.familyIssues();
    for(const entry of entries){
     const file=this.files.get(entry.id);
-    if(entry.originalId===entry.id && entry.createdAt>=Math.max(this.ledger.since,at-quotaRetention) &&
-       file?.complete && file.scanned && file.coveredFrom===0 && !this.journal?.error &&
-       !incomplete.has(entry.id)){
-     this.ledger.actual.complete.add(entry.id);
+    if(entry.originalId!==entry.id || !file?.complete || !file.scanned || file.coveredFrom!==0 ||
+       this.journal?.error || incomplete.has(entry.id))continue;
+    const point=this.ledger.actual.active.get(entry.id);
+    if(this.scanningAtQuery.delete(point))this.ledger.actual.confirmLocalCoverage(point,this.now());
+    if(entry.createdAt>=this.ledger.since){
+     if(entry.createdAt>=at-quotaRetention)this.ledger.actual.complete.add(entry.id);
+     else if(entry.createdAt>=floor)this.ledger.boundaryComplete.add(entry.id);
     }
    }
    this.lastCompletedAt=this.now();
    this.ledger.display.expire(this.lastCompletedAt);
+   this.ledger.inferences.expire(this.lastCompletedAt);
    // At most one other session per poll. Use the same verified view as a
    // foreground request without selecting a session or querying the provider.
    for(const source of this.displayQueue){
@@ -827,9 +985,10 @@ export class QuotaMonitor{
   this.usageAt=this.now();
   const actual=this.ledger.actual,reader=this.usageReader;
   const current=()=>!this.closed&&this.usageReader===reader;
-  const {incomplete}=this.familyIssues();
+  const {incomplete,failed}=this.familyIssues(),scanning=new Set();
   const coverage=source=>{
    const cursor=this.files.get(source);
+   if(cursor&&incomplete.has(source)&&!failed.has(source))scanning.add(source);
    return !incomplete.has(source) && cursor?.complete && cursor.coveredFrom!==null ? Math.max(cursor.coveredFrom,actual.truncatedAt??0) : null;
   };
   // The ranking request must never delay the account refresh or the JSONL polling loop.
@@ -839,12 +998,18 @@ export class QuotaMonitor{
     if(!current())return;
     const now=this.now();
     actual.update(points,now,limits?.planType?null:scopes,this.reader.enabled===false);
+    for(const p of points)if(scanning.has(p.source)&&p.coveredFrom===null&&actual.active.get(p.source)===p)
+     this.scanningAtQuery.add(p);
     if(!this.journal)return;
     this.displayQueue.clear();
     for(const t of this.ledger.tasks.values()){
-     if(t.internal||!finite(t.end)||t.end<now-quotaRetention||t.start>now-quotaRetention+86400000)continue;
+     if(t.internal||!finite(t.end)||t.end<now-quotaRetention)continue;
      const p=actual.active.get(t.source);
-     if(p&&!p.provisional&&!p.stale&&finite(p.percent))this.displayQueue.add(t.source);
+     if(!p||p.provisional||p.stale||!finite(p.percent))continue;
+     // A rolling or unknown-cycle reading can need an earlier witness
+     // even if the first task itself is not approaching expiry yet.
+     if(p.status==='partial'||p.cycle===null||t.start<=now-quotaRetention+86400000)
+      this.displayQueue.add(t.source);
     }
    })
    .catch(()=>{if(current())actual.failed(scopes,this.now());})
@@ -902,7 +1067,7 @@ export class QuotaMonitor{
   const issues=this.familyIssues();
   const ready=this.windowReady(selected,issues);
   return {...this.ledger.snapshot(this.now(),selected,page,ready,ready),
-   historyPending:this.pendingHistory.size,journalError:!!this.journal?.error,collecting:this.busy&&!this.lastCompletedAt,
+   historyPending:this.pendingHistory.size+(this.archiveScans??0),journalError:!!this.journal?.error,collecting:this.busy&&!this.lastCompletedAt,
    lastCompletedAt:this.lastCompletedAt,readErrors:this.errors||(issues.failed.has(selected)?1:0),limited:this.limited,observedSessions:this.files.size,
    refreshing:!!this.refreshing,accountEnabled:this.reader.enabled!==false,refreshAvailable:this.reader.enabled!==false||!!this.usageReader,
    refreshError:this.refreshError,refreshAt:this.refreshAt};

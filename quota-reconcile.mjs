@@ -1,4 +1,4 @@
-import {estimateTotals,rollingEdges,sameCycle} from './quota-actual.mjs';
+import {ActualUsage,estimateTotals,rollingPolicy,rollingEdges,sameCycle} from './quota-actual.mjs';
 import {closedForUsage,reportedEstimate} from './quota-estimate.mjs';
 import {buildUsageBounds} from './quota-bounds.mjs';
 
@@ -233,6 +233,20 @@ export function finalizeUsage({usage,source,groups,summary,turns,visible,readabl
        !Number.isFinite(owner.actual) || owner.actual<0 || !covered(t,owner) ||
        g.direction!==owner.direction || key!==id && g.count!=null)invalid.add(id);
   }
+  // Compare only owners whose actual task spans are wholly in this
+  // receipt. A lower amount after a real window exit is not a correction.
+  const point=usage?.active.get(source);
+  if(point && !point.stale && !point.provisional && !point.sessionReading &&
+     Number.isFinite(point.percent) && !summary.priorAt && groups.size){
+    // A lifetime counter may have restarted with a verified new opening.
+    const start=point.status==='available' && sameCycle(point,point)?
+      Math.max(point.createdAt,point.cycle-7*86400000):point.createdAt;
+    const w=observation(point,start);
+    const inside=new Set(counts.keys());
+    for(const [key,g] of groups)if(invalid.has(g.anchorId) || !covered(work.get(key),w))inside.delete(g.anchorId);
+    if(sum([...inside],id=>groups.get(id).actual)>point.percent+epsilon)
+      for(const id of inside)invalid.add(id);
+  }
   for(const [id,count] of counts)if(groups.get(id)?.count!==count)invalid.add(id);
   for(const [key,g] of groups)if(invalid.has(g.anchorId)) {
     groups.delete(key);
@@ -259,6 +273,522 @@ export function finalizeUsage({usage,source,groups,summary,turns,visible,readabl
        verifiedHistory(usage,source,turns,reference,retainedFrom))summary.reference.assigned=true;
   }
   return {withheld,reference,anchorId};
+}
+
+// Only a continuous lifetime series can span confirmed early resets.
+// Check the unfiltered receipts as well: quiet settlement hides warm gaps
+// and corrections, neither of which may be crossed by a new difference.
+function continuousTotals(periods,active,fromAt) {
+  let previous;
+  for(const {receipts,from,through} of periods) {
+    let first;
+    for(const p of receipts) {
+      if(p.asOf<fromAt && !previous)continue;
+      first??=p;
+      if(p.status!=='available' || p.provisional || !Number.isFinite(p.percent) ||
+         p.scope!==active.scope || p.createdAt!==active.createdAt || p.grouped!==active.grouped ||
+         p.asOf<from || p.asOf>through || !sameCycle(first,p) ||
+         previous && (p.asOf<=previous.asOf || p.percent<previous.percent))return false;
+      previous=p;
+    }
+  }
+  return previous && previous.asOf===active.asOf && previous.percent===active.percent;
+}
+
+// After per-period settlement, fill at most one continuous gap spanning
+// a confirmed reset. Neither a turn nor the total is split between weeks.
+export function crossCycleGroup({periods,source,raw,ordered,turns,groups,posting,estimates,replay=false}) {
+  const active=raw.active.get(source);
+  if(periods.length<2 || !raw.complete.has(source) || raw.truncatedAt || !raw.enabled ||
+     !Number.isFinite(active?.createdAt) || active.stale || active.sessionReading || active.provisional || active.status!=='available' ||
+     raw.revisions.get(source)>=0 || turns.length!==ordered.length || turns.some(t=>t.unlinked) ||
+     periods.some(p=>p.summary.revised || p.summary.priorAt || p.reference || p.pending?.size || p.withheld.size))return;
+
+  const rows=ordered.filter(t=>!posting?.members.has(t.key)).reverse();
+  const start=rows.findIndex(t=>!groups.has(t.key)), end=rows.findLastIndex(t=>!groups.has(t.key));
+  if(start<=0 || end<=start)return;
+  const members=rows.slice(start,end+1);
+  if(members.some(t=>groups.has(t.key)) ||
+     !periods.some((p,i)=>i && members[0].start<periods[i-1].through && members.at(-1).end>p.from))return;
+
+  // Both outer cutoffs must be high confidence. The last independent
+  // groups can start later, after another cutoff has confirmed the sum.
+  const stable=periods.flatMap(p=>p.stable??[]);
+  const left=stable.findLast(p=>p.asOf<members[0].start);
+  const right=stable.findLast(p=>p.asOf<(rows[end+1]?.start??Infinity));
+  const last=periods.findLast(p=>p.quiet?.settledAsOf)?.usage.active.get(source);
+  if(!left || !right || !last || !(left.percent>0) || !(right.percent>left.percent) ||
+     right.asOf-left.createdAt>7*86400000 || !continuousTotals(periods,active,left.asOf))return;
+
+  const bounds=new Map(turns.map(t=>[t.key,t]));
+  let before=0,after=0;
+  for(const [i,row] of rows.entries()) {
+    const t=bounds.get(row.key), g=groups.get(row.key);
+    if(!t || (t.historyClipped || t.boundaryOnly) && !(replay && i<start && !g?.direction) ||
+       !closedForUsage(t) || t.end==null ||
+       t.start<active.createdAt || t.end>last.asOf || g?.unconfirmed || g?.partial || g?.historical)return;
+    if(i<start) {
+      if(t.end>left.asOf)return;
+      if(g.count)before+=g.actual;
+    } else if(i>end) {
+      if(t.start<=right.asOf)return;
+      if(g.count)after+=g.actual;
+    } else if(t.start<=left.asOf || t.end>right.asOf)return;
+  }
+  if(!close(before,left.percent) || !close(right.percent+after,last.percent))return;
+
+  const anchorId=members.at(-1).key,direction='crossCycle';
+  const extra=new Map(members.map(t=>[t.key,{anchorId,direction}]));
+  const {estimate:percent,known,incomplete}=estimateTotals(members,estimates);
+  Object.assign(extra.get(anchorId),{count:members.length,fromAt:left.asOf,toAt:right.asOf,
+    before:left.percent,after:right.percent,actual:right.percent-left.percent,estimate:{percent,known,incomplete}});
+  if(members.some(t=>bounds.get(t.key).status==='ended'))extra.get(anchorId).unconfirmed=true;
+  finalizeUsage({groups:extra,source,turns,visible:members,summary:{},readable:true});
+  if(extra.size)return extra;
+}
+
+// Rebuild the last settled lifetime view independently of the later
+// rolling windows. Never subtract a partial reading from a lifetime one.
+export function lifetimeGroups({raw,source,periods,ordered,turns,groups,posting,estimates,settle,resets,retained,coverage}) {
+  const active=raw.active.get(source), current=periods.at(-1);
+  if(active?.status!=='partial' || !raw.enabled || !coverage ||
+     active.stale || active.provisional || active.sessionReading || raw.truncatedAt ||
+     raw.revisions.get(source)>=0 || current.usage.active.get(source)?.status!=='partial' ||
+     groups.size===ordered.length || current.summary.priorAt || current.summary.reference?.assigned)return;
+  const {receipts,stable}=current;
+  const full=stable?.findLast(p=>p.status==='available');
+  if(!full || !(full.percent>0) || !Number.isFinite(full.createdAt) ||
+     active.scope!==full.scope || active.createdAt!==full.createdAt || active.grouped!==full.grouped)return;
+  const index=receipts.indexOf(full), tail=receipts.slice(index+1);
+  if(!raw.complete.has(source)){
+    // A later flat lifetime sample can age beyond seven days. Keep the
+    // original in-range proof only through an uninterrupted identical run.
+    const proof=stable.findLast(p=>p.status==='available' && p.coveredFrom===0 &&
+      p.asOf-p.createdAt<=7*86400000 && p.percent===full.percent);
+    if(!proof || turns.some(t=>t.start>proof.asOf && t.start<=full.asOf) ||
+       receipts.slice(receipts.indexOf(proof),index+1).some(p=>p.status!=='available' ||
+         p.provisional || p.percent!==full.percent || p.scope!==full.scope || p.grouped!==full.grouped ||
+         p.createdAt!==full.createdAt || !sameCycle(p,full)))return;
+  }
+  // Establish the transition in the original cycle. Later windows only veto
+  // incompatible sums below, never set a baseline or assign new charges.
+  if(index<0 || !tail.length || !sameCycle(tail[0],full) ||
+     tail.at(-1).asOf!==active.asOf || tail.at(-1).percent!==active.percent ||
+     tail.some(p=>p.status!=='partial' || p.provisional || !Number.isFinite(p.percent) ||
+       p.scope!==full.scope || p.createdAt!==full.createdAt || p.grouped!==full.grouped ||
+       p.cycle!==null && !sameCycle(p,p) || p.asOf<=full.asOf))return;
+  const past=turns.filter(t=>t.start<=full.asOf);
+  const visible=keysOf(ordered.filter(t=>t.start<=full.asOf));
+  if(!past.length || past.filter(t=>!t.boundaryOnly).length!==visible.size ||
+     past.some(t=>!t.boundaryOnly && !visible.has(t.key) || t.unlinked || t.start<full.createdAt ||
+       !closedForUsage(t) || t.end==null || t.end>full.asOf))return;
+
+  // Replay the same settlement pipeline up to the historical cutoff.
+  // Boundary records can verify an earlier direct subtotal, never a new row.
+  const prior=new ActualUsage(true);
+  prior.complete.add(source);
+  prior.history.set(source,raw.readings(source).filter(p=>p.asOf<=full.asOf));
+  prior.activate(full);
+  const history=prior.periods(source,resets);
+  if(history.length!==periods.length || history.some((p,i)=>p.from!==periods[i].from ||
+     p.through!==periods[i].through))return;
+  const rows=[...past].sort((a,b)=>b.start-a.start || a.key.localeCompare(b.key));
+  const priorGroups=new Map();
+  for(const [i,part] of history.entries()) {
+    part.usage.replayKey=part.usage.active.get(source);
+    settle(part,i,history,rows,past);
+    if(part.summary.revised || part.summary.priorAt || part.pending?.size || part.withheld.size)return;
+    for(const [key,g] of part.groups)priorGroups.set(key,g);
+  }
+  const saved=new Set();
+  for(const {proof,rows} of retained) {
+    const key=source+':'+rows[0].turnId, g=priorGroups.get(key);
+    if(g?.count===rows.length && proof.fromAt===g.fromAt && proof.toAt===g.toAt &&
+       close(proof.actual,g.actual) && rows.every(r=>priorGroups.get(source+':'+r.turnId)?.anchorId===key))saved.add(key);
+  }
+  const retired=new Set();
+  for(const t of past)if(t.boundaryOnly || t.historyClipped) {
+    const g=priorGroups.get(priorGroups.get(t.key)?.anchorId);
+    if(!g || g.direction || g.unconfirmed || g.toAt>current.from)return;
+    if(t.boundaryOnly || saved.has(g.anchorId))retired.add(g.anchorId);
+  }
+  const bridge=crossCycleGroup({periods:history,source,raw:prior,ordered:rows,
+    turns:past,groups:priorGroups,estimates,replay:true});
+  // A bridge is needed only for a gap. A fully assigned history still
+  // has to pass the membership, sum and later-window checks below.
+  if(bridge)for(const [key,g] of bridge)priorGroups.set(key,g);
+
+  // Keep existing matches intact. A split, disputed or missing member
+  // invalidates a proposed whole-session reconciliation.
+  const spans=new Map(), extra=new Map(), narrowed=new Set();
+  for(const t of past) {
+    const g=priorGroups.get(t.key), live=groups.get(t.key);
+    if(!g || posting?.members.has(t.key))return;
+    if(live) {
+      if(live.anchorId!==g.anchorId || g.count && !close(g.actual,live.actual))return;
+      if(live.count!==g.count) {
+        // Only an independently verified, retained group may supersede
+        // the same interval charged to a smaller set of surviving rows.
+        if(!saved.has(t.key) || live.direction || !(live.count<g.count) ||
+           live.fromAt!==g.fromAt || live.toAt!==g.toAt)return;
+        narrowed.add(t.key);
+      }
+    } else if(!retired.has(g.anchorId)) {
+      // A reverse comparison may be withheld outside this period even
+      // when the earlier period has independently verified the same row.
+      if(groups.has(g.anchorId) || current.pending?.has(t.key) ||
+         current.withheld.has(t.key) && t.end>current.from)return;
+      extra.set(t.key,g);
+    }
+    const span=spans.get(g.anchorId)??{start:Infinity,end:-Infinity,actual:priorGroups.get(g.anchorId).actual};
+    span.start=Math.min(span.start,t.start);
+    span.end=Math.max(span.end,t.end);
+    spans.set(g.anchorId,span);
+  }
+  const limits=[...spans.values()];
+  if(!extra.size || !close(sum(limits,g=>g.actual),full.percent))return;
+
+  // A window cutting a group can contain any portion of its amount.
+  // Whole groups still inside give a lower bound; newer turns can add usage.
+  const newer=turns.filter(t=>t.start>full.asOf);
+  let previous=full, left=full.createdAt;
+  for(const p of tail) {
+    const window=observation(p,full.createdAt);
+    if(window.toAt<full.asOf && past.some(t=>t.end>window.toAt))return;
+    const minimum=sum(limits,g=>covered(g,window)?g.actual:0);
+    const added=sum(newer,t=>{
+      const g=groups.get(t.key);
+      return g?.count && g.fromAt>=window.fromAt && g.toAt<=window.toAt?g.actual:0;
+    });
+    if(p.percent+epsilon<minimum+added)return;
+    if(!newer.some(t=>t.start<p.asOf)) {
+      const maximum=sum(limits,g=>touches(g,window)?g.actual:0);
+      if(p.percent>Math.min(previous.percent,maximum)+epsilon)return;
+      if(!close(previous.percent,p.percent) && !past.some(t=>t.start<window.fromAt && t.end>left))return;
+    }
+    previous=p;
+    left=window.fromAt;
+  }
+  return {extra,narrowed,proof:full};
+}
+
+// A missing session reading supplies no equation. It can interrupt a
+// difference without contradicting an older, independently closed group.
+function missingReceipt(p){
+  return p.status==='unavailable' && p.percent===null &&
+    Number.isFinite(p.coveredFrom) && p.coveredFrom<=Math.max(p.createdAt,rollingEdges(p.asOf).oldEdge);
+}
+
+// The current period also checks older work for window overlap. Its
+// exclusions apply to new allocations, not to another period's owners.
+function historyBlocks(periods,turns,archived=false){
+  const blocked=new Set();
+  for(const t of turns){
+    const part=periods.find(p=>p.within(t));
+    if(!part || !archived && t.historyClipped || part.pending?.has(t.key) || part.withheld.has(t.key))blocked.add(t.key);
+  }
+  return blocked;
+}
+
+// Replay the original receipts with today's task boundaries. The result
+// only supplies historical owners, never a current-period opening.
+function previousSettlement({raw,source,periods,turns,ordered,settle,resets,floor,groups,posting,estimates,independentWindow,delay}) {
+  const latest=raw.active.get(source), current=periods.at(-1);
+  if(current.summary.priorAt ||
+     groups.size===ordered.length || !Number.isFinite(latest.asOf))return;
+  const list=raw.readings(source);
+  const verified=p=>p && !p.stale && !p.sessionReading && !p.provisional &&
+    p.scope===latest.scope && p.createdAt===latest.createdAt && p.grouped===latest.grouped;
+  const numeric=p=>['available','partial'].includes(p.status) && Number.isFinite(p.percent);
+  // Start before a gap or a change of period, including an unknown one.
+  // Neither supplies evidence against the last independently closed group.
+  const gap=list.findLastIndex(missingReceipt);
+  let index=list.findLastIndex((p,i)=>numeric(p) && sameCycle(p,p) &&
+    (i<gap || !numeric(latest) || !sameCycle(p,latest)));
+  // The older amount itself may have been an independent whole-window
+  // reading without any cycle label. Reproduce it using its own cutoff.
+  if(index<0 && independentWindow)index=list.findLastIndex((p,i)=>i<list.length-1 &&
+    numeric(p) && p.cycle===null && (i<gap || latest.cycle!==null));
+  if(index<0 || index===list.length-1)return;
+  const point=list[index], later=list.slice(index+1);
+  if(!verified(point) || !verified(latest) || later.at(-1).asOf!==latest.asOf ||
+     later.at(-1).percent!==latest.percent || later.at(-1).status!==latest.status)return;
+
+  let previous=point;
+  for(const [i,p] of later.entries()){
+    const last=i?later[i-1]:point;
+    if(!verified(p) || p.asOf<=last.asOf || p.at<last.at)return;
+    if(p.status==='unavailable'){
+      if(!missingReceipt(p))return;
+      continue;
+    }
+    if(!numeric(p) || p.status!==point.status ||
+       !Number.isFinite(p.coveredFrom) || p.coveredFrom>observation(p,p.createdAt).fromAt)return;
+    const before=observation(previous,point.createdAt), after=observation(p,point.createdAt);
+    // With no exits, a decrease is a correction. With no entries, a
+    // higher reading may be a backfill to the very groups being restored.
+    const left=after.fromAt>before.fromAt && turns.some(t=>t.start<after.fromAt && (t.end??Infinity)>before.fromAt);
+    const entered=after.toAt>before.toAt && turns.some(t=>t.start<after.toAt && (t.end??Infinity)>before.toAt);
+    if(p.percent<previous.percent-epsilon && !left ||
+       p.percent>previous.percent+epsilon && !entered)return;
+    previous=p;
+  }
+  const prior=new ActualUsage(true);
+  prior.complete=raw.complete;
+  prior.history.set(source,list.slice(0,index+1));
+  prior.activate(point);
+  const history=prior.periods(source,resets);
+  const window=observation(point,point.createdAt);
+  if(!raw.complete.has(source) && (window.fromAt<floor ||
+     !Number.isFinite(point.coveredFrom) || point.coveredFrom>window.fromAt))return;
+  const past=turns.filter(t=>t.start<=point.asOf);
+  const rows=ordered.filter(t=>t.start<=point.asOf);
+  const proposed=new Map();
+  for(const [i,part] of history.entries()){
+    part.usage.replayKey=point;
+    settle(part,i,history,rows,past);
+    if(part.summary.revised || part.summary.priorAt)return;
+    for(const [key,g] of part.groups)proposed.set(key,g);
+  }
+  const part=history.at(-1);
+  if(part.quiet?.settledAsOf!==point.asOf)return;
+  if(point.cycle===null){
+    const window=independentWindow({raw:prior,source,active:point,family:past,periods:history,floor,delay});
+    const whole=window && independentGroup(window,rows,proposed,estimates,part.reference,part.summary);
+    if(!whole)return;
+    for(const [key,g] of whole)proposed.set(key,g);
+  }else if(!part.quiet.tier)return;
+  const bridge=crossCycleGroup({raw:prior,source,periods:history,ordered:rows,
+    turns:past,groups:proposed,estimates});
+  if(bridge)for(const [key,g] of bridge)proposed.set(key,g);
+  intactWindow({source,turns:past,estimates,floor},part,proposed,groups);
+  // A delayed observation cannot be lower than the sum of wholly
+  // contained groups. Count each owner once, including live assignments.
+  const spans=new Map();
+  for(const t of turns){
+    const g=groups.get(t.key)??proposed.get(t.key);
+    if(!g)continue;
+    const span=spans.get(g.anchorId)??{start:Infinity,end:-Infinity,actual:0};
+    span.start=Math.min(span.start,t.start);
+    span.end=Math.max(span.end,t.end??Infinity);
+    if(g.count)span.actual=g.actual;
+    spans.set(g.anchorId,span);
+  }
+  for(const p of later)if(numeric(p)){
+    const w=observation(p,p.createdAt);
+    if(sum([...spans.values()],g=>covered(g,w)?g.actual:0)>p.percent+epsilon)return;
+  }
+  return {proposed,point};
+}
+
+// A rolling window may start before a confirmed reset even though all
+// work in it is later. Verify both complete ranges before using the usual
+// window solver. Never turn the reset into an artificial opening zero.
+function intactWindow({source,turns,estimates,floor},part,groups,live){
+  const p=part.usage.active.get(source);
+  if(p?.status!=='partial' || part.quiet?.tier!==2 || !part.from ||
+     part.summary.revised || part.summary.priorAt || part.pending?.size || part.withheld.size)return;
+  const w=observation(p,p.createdAt);
+  if(w.fromAt>=part.from || !(p.percent>0))return;
+  const i=part.receipts.findLastIndex(r=>r.asOf===p.asOf);
+  const a=part.receipts[i-1];
+  if(!a || a.status!=='partial' || a.provisional || a.asOf>=p.asOf || a.scope!==p.scope ||
+     a.grouped!==p.grouped || a.createdAt!==p.createdAt || !sameCycle(a,p) ||
+     a.percent!==p.percent || !part.stable.includes(a))return;
+  const before=observation(a,p.createdAt);
+  if(before.fromAt<floor || ![a,p].every(r=>Number.isFinite(r.coveredFrom) && r.coveredFrom<=before.fromAt))return;
+  const items=turns.filter(t=>touches(t,before)||touches(t,w));
+  if(!items.length || items.some(t=>t.start<part.from || !covered(t,before) || !covered(t,w) ||
+     t.boundaryOnly || t.historyClipped || t.unlinked || !closedForUsage(t) ||
+     groups.has(t.key) || live.has(t.key)))return;
+  const ref=part.usage.reference(source,items,estimates,groups,part.summary);
+  if(!ref || ref.value.excluded)return;
+  windowTotal([before,w],items,groups,estimates,p,{intervals:[]},ref,{pending:new Set()});
+}
+
+// An aged-out calculation can still have a verifiable display proof.
+// Compare complete groups (including live owners) against every newer
+// window. Never use a cached subtotal to solve for another task.
+function retainedHistory(input,extra){
+  const {raw,source,turns,groups,posting,periods,archived,ordered,retained,priorWindow}=input;
+  if(!archived?.length || periods.some(p=>p.summary.revised||p.summary.priorAt))return;
+  const active=raw.active.get(source),list=raw.readings(source);
+  if((active.status!=='partial' && !missingReceipt(active)) || active.coveredFrom!==0||list.at(-1)?.asOf!==active.asOf ||
+     list.at(-1).percent!==active.percent)return;
+  const live=new Map([...groups,...extra]), owners=new Map(), visible=keysOf(ordered);
+  const blocked=historyBlocks(periods,turns,true);
+  for(const key of live.keys())blocked.add(key);
+  for(const key of posting?.members??[])blocked.add(key);
+  for(const g of retained)for(const r of g.rows)blocked.add(source+':'+r.turnId);
+  for(const t of turns){
+    const g=live.get(t.key);
+    if(!g)continue;
+    const owner=owners.get(g.anchorId)??{start:Infinity,end:-Infinity,actual:live.get(g.anchorId).actual};
+    owner.start=Math.min(owner.start,t.start);
+    owner.end=Math.max(owner.end,t.end);
+    owners.set(g.anchorId,owner);
+  }
+  const accepted=[],work=new Map(turns.map(t=>[t.key,t]));
+  for(const {g,point} of archived){
+    const keys=g.rows.map(r=>source+':'+r.turnId);
+    if(keys.some(k=>blocked.has(k))||!keys.some(k=>visible.has(k)))continue;
+    // Receipt boundaries may be hours wider than the tasks they prove.
+    const items=keys.map(k=>work.get(k));
+    if(items.some(t=>!t))continue;
+    const span={start:Math.min(...items.map(t=>t.start)),end:Math.max(...items.map(t=>t.end)),actual:g.proof.actual};
+    const later=list.slice(list.indexOf(point)+1);
+    const corroborated=priorWindow && priorWindow.p.asOf>=point.asOf &&
+      keys.every(key=>priorWindow.keys.has(key));
+    let prior=point,last=point;
+    for(const p of later){
+      if(p.scope!==point.scope||p.createdAt!==point.createdAt||p.grouped!==point.grouped||
+         p.provisional||p.stale||p.sessionReading||p.asOf<=last.asOf||p.at<last.at)return;
+      last=p;
+      if(missingReceipt(p))continue;
+      if(!Number.isFinite(p.percent)||
+         p.status!=='partial'&&p.status!==prior.status)return;
+      const w=observation(p,p.createdAt),prev=observation(prior,p.createdAt);
+      if(p.percent>prior.percent+epsilon && touches(span,w) &&
+         !turns.some(t=>t.start<w.toAt&&(t.end??Infinity)>prev.toAt) &&
+         !(corroborated && prior.asOf>=priorWindow.p.asOf))return;
+      if(p.percent+epsilon<prior.percent &&
+         !turns.some(t=>t.start<w.fromAt&&(t.end??Infinity)>prev.fromAt))return;
+      prior=p;
+    }
+    owners.set(keys[0],span);
+    for(const key of keys)blocked.add(key);
+    accepted.push(g);
+  }
+  if(!accepted.length)return;
+  const first=Math.min(...accepted.map(g=>g.proof.asOf));
+  for(const p of list)if(p.asOf>=first && Number.isFinite(p.percent)){
+    const w=observation(p,p.createdAt);
+    if(sum([...owners.values()],g=>covered(g,w)?g.actual:0)>p.percent+epsilon)return;
+  }
+  retained.push(...accepted);
+}
+
+// A new reporting period may prove the total of an old window again
+// without reproducing its partition. Prefer the finer original solution
+// only when the full amount still agrees. A later superset at the same
+// amount has no positive posting evidence for the extra members.
+function previousPartition(input){
+  const {groups,ordered,turns,periods,posting}=input;
+  const ref=periods.at(-1).summary.reference;
+  const owner=ref?.assigned?ref:groups.get(groups.values().next().value?.anchorId);
+  if(!owner || !ref?.assigned && owner.basis!=='window' || owner.count!==ordered.length || owner.count<2)return;
+  const saved=previousSettlement({...input,groups:new Map()});
+  const extra=saved?.proposed;
+  if(!extra?.size || extra.size>ordered.length)return;
+  const subset=extra.size<ordered.length;
+  if(subset && (saved.point.percent!==owner.actual ||
+     ordered.some(t=>!extra.has(t.key) && t.start<=saved.point.asOf)))return;
+  const blocked=historyBlocks(periods,turns);
+  for(const key of extra.keys())if(blocked.has(key) || posting?.members.has(key))return;
+  const count=extra.size;
+  finalizeUsage({groups:extra,turns,visible:ordered,summary:{},readable:true});
+  const owners=[...extra.values()].filter(g=>g.count);
+  if(extra.size!==count || !subset && owners.length<2 || owners.some(g=>g.unconfirmed || !(g.actual>0)) ||
+     !close(sum(owners,g=>g.actual),owner.actual))return;
+  const first=input.raw.readings(input.source)[0].asOf;
+  const witnesses=new Map(owners.map(g=>[g.anchorId,{first,point:saved.point}]));
+  return {extra,witnesses,narrowed:new Set(),replaceWindow:true};
+}
+
+// All routes must have a complete, contiguous set of visible rows. A
+// conflict, an unresolved worker or a live owner vetoes the entire group.
+export function historicalGroups(input){
+  const {raw,source,periods,ordered,turns,groups,posting}=input;
+  const active=raw.active.get(source),current=periods.at(-1);
+  if(!raw.enabled || !active || active.stale || active.sessionReading || active.provisional ||
+     raw.truncatedAt || raw.revisions.get(source)>=0 ||
+     !ordered.length)return;
+  if(groups.size===ordered.length || current.summary.reference?.assigned)return previousPartition(input);
+  const replay=lifetimeGroups(input);
+  const extra=replay?.extra??new Map(), narrowed=replay?.narrowed??new Set();
+  const witnesses=new Map(),first=raw.readings(source)[0]?.asOf;
+  for(const [key,g] of extra)if(g.count)witnesses.set(key,{first,point:replay.proof});
+  const live=new Map([...groups,...extra]);
+  const saved=previousSettlement({...input,groups:live});
+  const proposed=saved?.proposed??new Map();
+  const priorKeys=new Set(proposed.keys());
+  if(current.quiet?.settledAsOf===active.asOf)intactWindow(input,current,proposed,live);
+  if(proposed.size){
+    const invalid=new Set(), candidates=new Map(), blocked=historyBlocks(periods,turns);
+    // Keep the original unconfirmed flag for calibration. A successor
+    // proves an end bound for a whole direct subtotal, not a split.
+    const inferred=new Set();
+    for(const t of turns)if(t.status==='ended' && priorKeys.has(t.key)){
+      const id=proposed.get(t.key).anchorId;
+      if(!proposed.get(id)?.direction)inferred.add(id);
+    }
+    for(const [key,g] of proposed){
+      const owner=proposed.get(g.anchorId);
+      if(!owner || (owner.unconfirmed && !inferred.has(g.anchorId)) || !(owner.actual>0) ||
+         groups.has(key) || extra.has(key) ||
+         narrowed.has(key) || blocked.has(key) || posting?.members.has(key))invalid.add(g.anchorId);
+    }
+    for(const [key,g] of proposed)if(!invalid.has(g.anchorId))candidates.set(key,g);
+    finalizeUsage({groups:candidates,turns,visible:ordered,summary:{},readable:true});
+    for(const [key,g] of candidates){
+      extra.set(key,g);
+      if(g.count)witnesses.set(key,{first,point:priorKeys.has(key)?saved.point:active});
+    }
+  }
+  retainedHistory(input,extra);
+  if(extra.size||narrowed.size)return {extra,narrowed,witnesses};
+}
+
+// A corroborated window can exceed the known groups without proving
+// that any particular remaining turn has posted. Expose the difference
+// once, without manufacturing an owner, a lower bound or a new receipt.
+export function unallocatedWindow(raw,source,turns,groups,periods,posting,floor,delay,receipts){
+  const p=receipts?.at(-1)??raw.active.get(source);
+  if(!delay || !groups.size || !raw.enabled || raw.truncatedAt || p?.status!=='partial' ||
+     p.provisional || p.sessionReading || p.stale || !(p.percent>0) || raw.revisions.get(source)>=0 ||
+     periods.some(part=>part.summary.revised || part.summary.priorAt || part.summary.reference?.assigned))return;
+  // A delayed batch may have no cycle until the next refresh. A new
+  // warm turn must neither erase an earlier corroborated difference nor
+  // inherit it. Require two matching cutoffs before that turn began.
+  const list=receipts??raw.readings(source);
+  let warm=Infinity;
+  for(const t of turns)if(t.start<p.asOf && (t.end??Infinity)+delay>p.asOf)
+    warm=Math.min(warm,t.start);
+  const i=list.findLastIndex((r,j)=>list[j+1]?.asOf<warm&&sameCycle(r,r));
+  if(i<0 || list.at(-1).asOf!==p.asOf || p.cycle!==null&&!sameCycle(p,p))return;
+  const prev=list[i];
+  if(i===list.length-2&&p.cycle!==null&&!sameCycle(prev,p))return;
+  const a=observation(prev,p.createdAt), confirmed=observation(list[i+1],p.createdAt);
+  const b=observation(p,p.createdAt);
+  if(a.fromAt<floor || list.slice(i).some((r,j)=>r.status!=='partial' || r.provisional ||
+     r.scope!==p.scope || r.grouped!==p.grouped || r.createdAt!==p.createdAt || r.percent!==p.percent ||
+     !Number.isFinite(r.coveredFrom) || r.coveredFrom>a.fromAt || j&&r.asOf<=list[i+j-1].asOf))return;
+  const missing=new Set(), owners=new Map();
+  let clipped=false;
+  for(const t of turns){
+    if(t.start>=p.asOf || t.end!=null && t.end<=a.fromAt)continue;
+    if(t.start>=warm){
+      if(t.unlinked || t.boundaryOnly || groups.has(t.key))return;
+      continue;
+    }
+    if(!covered(t,a)||!covered(t,confirmed)||!closedForUsage(t)||t.unlinked||t.boundaryOnly||
+       t.end+delay>prev.asOf || posting?.members.has(t.key) ||
+       periods.some(part=>part.pending?.has(t.key)||part.withheld.has(t.key)))return;
+    // Once a newer window cuts an old group, the ambiguity remains but
+    // subtracting the entire group would no longer prove the difference.
+    if(!covered(t,b))clipped=true;
+    const g=groups.get(t.key);
+    if(!g)missing.add(t.key);
+    else owners.set(g.anchorId,(owners.get(g.anchorId)??0)+1);
+  }
+  if(!owners.size||!missing.size)return;
+  let assigned=0;
+  for(const [id,n] of owners){
+    const g=groups.get(id);
+    if(g?.count!==n || g.unconfirmed || !Number.isFinite(g.actual))return;
+    assigned+=g.actual;
+  }
+  if(p.percent>assigned+epsilon)return {missing,amount:clipped?undefined:p.percent-assigned};
 }
 
 // A lifetime reading may describe a whole completed session even when its
@@ -351,6 +881,41 @@ function canCombineWindow(keys,groups,bounds) {
     if(!r || close(r.min,r.max) || g.actual<r.min-epsilon || g.actual>r.max+epsilon)return false;
   }
   return true;
+}
+
+// An older, unresolved interval may be entirely inside a newly corroborated
+// window. It is evidence about that window, not a second amount to add.
+function enclosedIntervals(summary,w,members){
+  if(!summary?.intervals.length || summary.revised || summary.priorAt)return false;
+  let edge=w.fromAt,amount=0,used=0;
+  for(const i of [...summary.intervals].sort((a,b)=>a.fromAt-b.fromAt)){
+    if(i.clipped || !(i.percent>0) || !(i.fromAt>=edge && i.toAt<=w.toAt && i.toAt>i.fromAt))return false;
+    const block=members.filter(t=>touches(t,i));
+    if(!block.length || block.some(t=>!covered(t,i)))return false;
+    edge=i.toAt;
+    used+=block.length;
+    amount+=i.percent;
+  }
+  return used<members.length && w.percent>amount+epsilon;
+}
+
+// Whole-scope readings need no opening balance. Install only a disjoint
+// group, after ordinary attribution and history replay have finished.
+export function independentGroup(window,ordered,groups,shares,reference,summary){
+  const {keys,p}=window, partial=p.status==='partial';
+  const members=ordered.filter(t=>keys.has(t.key)).reverse(),w=observation(p,p.createdAt);
+  if(members.length!==keys.size || members.some(t=>groups.has(t.key)))return;
+  const enclosed=partial && !reference && window.clean &&
+    ordered.every(t=>keys.has(t.key)?covered(t,w):!touches(t,w)) && enclosedIntervals(summary,w,members);
+  const ref=reference?.value;
+  if(partial && !enclosed && (ref?.kind!=='partial' || ref.excluded || ref.actual!==p.percent ||
+     ref.count!==keys.size || [...keys].some(k=>!reference.members.has(k))))return;
+  const extra=new Map();
+  install(members,extra,shares,w,p.percent,partial);
+  if(partial)Object.assign(extra.get(members.at(-1).key),{basis:'window',fromAt:w.fromAt,toAt:w.toAt,
+    ...rollingPolicy});
+  if(enclosed)summary.intervals=[];
+  return extra;
 }
 
 // Test the whole window in the normal task-expiry model after all

@@ -340,6 +340,17 @@ body:has(.prefs[open]){overflow:hidden}
 [data-theme="dark"] .pref-switch:checked::after{background:var(--card)}
 .pref-switch:disabled{opacity:.6;cursor:not-allowed}
 .pref-row .pref-lock,#pref-session-limits,#pref-message{color:var(--amber)}
+#backup-settings[aria-disabled="true"]{filter:grayscale(1);opacity:.65}
+#backup-settings[aria-disabled="true"] :is(button,label){cursor:not-allowed}
+.backup-actions,.quota-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.quota-actions{margin-left:auto}
+.backup-location{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;padding:9px 0 12px;border-bottom:1px solid var(--line)}
+.backup-location label{font-weight:550;flex:1 1 auto}
+#backup-folder{display:block;flex-basis:100%;min-width:0;overflow-wrap:anywhere;background:var(--bg);padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;user-select:text}
+.backup-location p,#backup-message,#quota-save-message{margin:0;flex-basis:100%;font-size:12px;line-height:1.55;color:var(--muted)}
+#backup-summary,#backup-message,#quota-save-message{color:var(--teal)}
+#quota-save-message{margin-bottom:8px}
+#backup-message.backup-error,#quota-save-message.backup-error,#backup-history-hint{color:var(--amber)}
 .prefs .panel-order-settings{background:var(--bg);border-radius:10px;margin:0 0 6px}
 .prefs .panel-order-settings button{margin:2px 0}
 #usage-consent{width:min(438px,calc(100% - 28px));padding:24px}

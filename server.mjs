@@ -10,6 +10,7 @@ import {MonitorSettings,changeSettings} from './settings.mjs';
 import {NetworkMonitor} from './network.mjs';
 import {NetworkHistory} from './network-history.mjs';
 import {QuotaMonitor} from './quota.mjs';
+import {QuotaBackups,backupAction} from './quota-backup.mjs';
 import {UpdateChecker} from './update.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -36,7 +37,10 @@ function withAgents(turn,entries,seen,used){
   const child=entries.get(start.id);
   if(!child?.isWorkAgent||child.isGuardianReview||child.parentId!==turn.id||seen.has(child.id))continue;
   let reader=agentTails.get(child.id);
-  if(!reader){reader=new SessionTail(child.file,blankState(child.id),true,child.forked?child.createdAt:null);agentTails.set(child.id,reader);}
+  if(!reader||reader.file!==child.file||reader.archiveStamp!==child.archiveStamp){
+   reader=new SessionTail(child.file,blankState(child.id),true,child.forked?child.createdAt:null);
+   reader.archiveStamp=child.archiveStamp;agentTails.set(child.id,reader);
+  }
   if(!used.has(child.id))reader.poll();
   used.add(child.id);
   const childTurn=reader.getTurns(0).find(candidate=>candidate.turnId&&Number.isFinite(candidate.startedAt)&&candidate.startedAt>=child.createdAt);
@@ -55,7 +59,9 @@ const sessionContexts=new Map();
 const settings=new MonitorSettings(home);
 let network=new NetworkMonitor();
 const networkHistory=new NetworkHistory();
-const quota=new QuotaMonitor(home,{persist:true,live:settings.values.account,usageEnabled:settings.values.session});
+const backups=new QuotaBackups(home);
+const quota=new QuotaMonitor(home,{persist:true,backup:backups,live:settings.values.account,usageEnabled:settings.values.session});
+backups.reload();
 function applySetting(key,enabled){
  if(key==='account')quota.setAccountEnabled(enabled);
  if(key==='session')quota.setUsageEnabled(enabled);
@@ -72,7 +78,12 @@ function select(id){
  const entry=sessions.find(x=>x.id===id);if(!entry)return false;
  if(selectedId&&tail)sessionContexts.set(selectedId,{state,tail,lastDbId,dbRevision});
  selectedId=id;const saved=sessionContexts.get(id);
- if(saved){({state,tail,lastDbId,dbRevision}=saved);}else{state=blankState(id);tail=new SessionTail(entry.file,state,false,entry.forked?entry.createdAt:null);lastDbId=0;dbRevision=null;}
+ if(saved?.tail.file===entry.file&&saved.tail.archiveStamp===entry.archiveStamp){
+  ({state,tail,lastDbId,dbRevision}=saved);
+ }else{
+  state=blankState(id);tail=new SessionTail(entry.file,state,false,entry.forked?entry.createdAt:null);
+  tail.archiveStamp=entry.archiveStamp;lastDbId=0;dbRevision=null;
+ }
  state.title=entry.title;return true;
 }
 function database(){
@@ -83,10 +94,14 @@ function database(){
  }catch{state.dbError='连接日志暂不可读；会话计时仍可用';}
 }
 function poll(){const before=performance.now();
+ backups.tick(Date.now());
  if(Date.now()-lastDiscovery>5000)discover();
  if(!state){const first=latestNormalSession();if(first)select(first.id);}
  quota.poll(sessions,selectedId).catch(()=>{});
- if(tail){tail.poll(quota.sessionBoundary(selectedId));const entry=sessions.find(x=>x.id===selectedId);if(entry)state.title=entry.title;
+ if(tail){
+  const entry=sessions.find(x=>x.id===selectedId);
+  if(entry&&(tail.file!==entry.file||tail.archiveStamp!==entry.archiveStamp))select(selectedId);
+  tail.poll(quota.sessionBoundary(selectedId));if(entry)state.title=entry.title;
   tail.flushLogs();database();if(db){try{
    if(tail.logRevision!==dbRevision){lastDbId=0;dbRevision=tail.logRevision;}
    const starts=tail.logStates().map(turn=>turn.startedAt).filter(Number.isFinite);
@@ -127,6 +142,11 @@ const server=http.createServer((req,res)=>{
   }).catch(()=>{if(!res.destroyed)json(res,500,{ok:false});});
   return;
  }
+ if(req.method==='POST'&&url.pathname==='/api/quota/backup'){
+  backupAction(req,origin,backups).then(([status,data])=>{if(!res.destroyed)json(res,status,data);})
+   .catch(()=>{if(!res.destroyed)json(res,500,{error:'save'});});
+  return;
+ }
  if(req.method==='POST'&&url.pathname==='/api/update/check'){
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='check-update'){json(res,403,{error:'请求来源不允许'});return;}
   updates.check().then(result=>{if(!res.destroyed)json(res,200,result);}).catch(()=>{if(!res.destroyed)json(res,200,{ok:false,error:'unavailable'});});return;
@@ -162,13 +182,19 @@ const server=http.createServer((req,res)=>{
   const familyTurns=turns.map(turn=>withAgents(turn,entries,new Set([turn.id]),used));
   for(const id of agentTails.keys())if(!used.has(id))agentTails.delete(id);
   const currentTurn=familyTurns.at(-1)||state;
-  json(res,200,{turns:familyTurns,settings:settings.snapshot(),network:network.snapshot(),quota:quota.snapshot(selectedId,url.searchParams.has('quotaLimit')?{limit:Number(url.searchParams.get('quotaLimit')),offset:Number(url.searchParams.get('quotaOffset'))}:null),serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
+  const pageRequest=url.searchParams.has('quotaLimit')?{limit:Number(url.searchParams.get('quotaLimit')),offset:Number(url.searchParams.get('quotaOffset'))}:null;
+  const live=quota.snapshot(selectedId,pageRequest);
+  const result={turns:familyTurns,settings:settings.snapshot(),network:network.snapshot(),quota:live,serverNow:Date.now(),lastCheckedAt,pollMs,source:'本机会话 JSONL + 只读 SQLite',discoveryError,
    latestSessionId:latestNormal?.id||null,internalSessionCount:sessions.filter(s=>s.isGuardianReview).length,
    subtaskSessionCount:sessions.filter(s=>s.isWorkAgent&&!s.isGuardianReview).length,
    sessions:choices.map(({id,title,mtime,isGuardianReview,isWorkAgent,parentId,agentName})=>({
     id,title:isWorkAgent&&!isGuardianReview?'子任务 '+(agentName||id.slice(0,8))+' · '+(entries.get(parentId)?.title||'父会话')+' ('+(parentId||'?')+')':title,
     mtime,isGuardianReview,isWorkAgent,parentId,
-    status:id===selectedId?currentTurn.status:quota.sessionStatus(id)})),state:currentTurn});return;
+    status:id===selectedId?currentTurn.status:quota.sessionStatus(id)})),state:currentTurn};
+  backups.project(live,quota,selectedId,pageRequest).then(view=>{
+   if(!res.destroyed)json(res,200,{...result,quota:view});
+  }).catch(()=>{if(!res.destroyed)json(res,200,result);});
+  return;
  }
  if(req.method==='POST'&&url.pathname==='/api/quota/refresh'){
   if(req.headers.origin!==origin||req.headers['x-monitor-action']!=='refresh-quota'){json(res,403,{error:'请求来源不允许'});return;}
@@ -190,9 +216,9 @@ function openWindow(url){
   const child=edge?spawn(edge,[`--app=${url}`,'--window-size=797,930'],{detached:true,stdio:'ignore',windowsHide:false}):spawn('powershell.exe',['-NoProfile','-Command',`Start-Process '${url}'`],{detached:true,stdio:'ignore',windowsHide:true});child.unref();
  }else console.log(`Open ${url}`);
 }
-function shutdown(){if(closing)return;closing=true;updates.stop();clearInterval(timer);clearInterval(historyTimer);network.stop();quota.stop();try{db?.close();}catch{}for(const socket of clients)socket.destroy();server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),800).unref();}
+function shutdown(){if(closing)return;closing=true;updates.stop();clearInterval(timer);clearInterval(historyTimer);network.stop();quota.stop();backups.close();try{db?.close();}catch{}for(const socket of clients)socket.destroy();server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),800).unref();}
 server.on('error',async error=>{
- clearInterval(timer);clearInterval(historyTimer);network.stop();quota.stop();try{db?.close();}catch{}
+ clearInterval(timer);clearInterval(historyTimer);network.stop();quota.stop();backups.close();try{db?.close();}catch{}
  if(error.code==='EADDRINUSE'){
   try{const r=await fetch(`http://127.0.0.1:${port}/api/health`,{signal:AbortSignal.timeout(1500)});const info=await r.json();if(info.app==='codex-local-monitor'){if(args.includes('--open'))openWindow(`http://127.0.0.1:${port}/`);console.log('监控已运行，已复用窗口入口。');process.exit(0);}}catch{}
   console.error(`本机端口 ${port} 已被其他程序占用；可用 --port 指定其他端口。`);
